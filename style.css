@@ -40,12 +40,6 @@ body.gmc-off #gmc_wand { display: none !important; }
 .gmc-bottom { display: flex; justify-content: flex-end; margin-top: 0.3em; }
 .gmc-pos-meta { margin-top: 0.3em; }
 
-.gmc-l-good { --gmc-c: var(--gmc-good); }
-.gmc-l-mid { --gmc-c: var(--gmc-mid); }
-.gmc-l-bad { --gmc-c: var(--gmc-bad); }
-.gmc-l-warm { --gmc-c: var(--gmc-warm); }
-.gmc-l-neutral { --gmc-c: var(--gmc-neutral); }
-
 /* ---------- gauge ---------- */
 .gmc-gauge { width: 1.35em; height: 1.35em; flex: 0 0 auto; }
 .gmc-g-track { stroke: color-mix(in srgb, var(--SmartThemeBodyColor, #888) 30%, transparent); stroke-width: 3; fill: none; stroke-linecap: round; }
@@ -173,3 +167,22 @@ body.gmc-off #gmc_wand { display: none !important; }
 @media (prefers-reduced-motion: reduce) {
     .gmc-panel, .gmc-chip { transition: none !important; }
 }
+
+/* Apply status after all component defaults. */
+.gmc-l-good { --gmc-c: var(--gmc-good); }
+.gmc-l-mid { --gmc-c: var(--gmc-mid); }
+.gmc-l-bad { --gmc-c: var(--gmc-bad); }
+.gmc-l-warm { --gmc-c: var(--gmc-warm); }
+.gmc-l-neutral { --gmc-c: var(--gmc-neutral); }
+
+
+.gmc-seg-unknown { background: color-mix(in srgb, var(--gmc-neutral) 10%, transparent); }
+.gmc-panel, .gmc-mini, .gmc-panel * { box-sizing: border-box; }
+.gmc-head-t, .gmc-stats, .gmc-cause, .gmc-mini { overflow-wrap: anywhere; }
+.gmc-ring { width: 5.8em; height: 5.8em; }
+.gmc-tag { white-space: normal; text-align: right; }
+.gmc-row-p { flex-shrink: 0; }
+.gmc-diff > div { min-width: 0; }
+.gmc-panel .gmc-body > * { flex-shrink: 0; }
+.gmc-ring small { white-space: nowrap; }
+.gmc-panel .gmc-body { min-height: 0; }
