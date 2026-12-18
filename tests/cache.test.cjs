@@ -4,7 +4,7 @@ const {test, beforeEach} = require('node:test');
 const assert = require('node:assert/strict');
 let c, response;
 global.SillyTavern = {getContext: () => c};
-global.document = {addEventListener(){}, querySelector:()=>null, getElementById:()=>null};
+global.document = {addEventListener(){}, querySelectorAll:()=>[], querySelector:()=>null, getElementById:()=>null};
 global.window = {fetch: async (...args)=>response(...args)};
 const api = require('../index.js');
 const {state, normalizeUsage, readUsage, settings, generationStarted, generationEnded, messageReceived, resetSession,
@@ -23,7 +23,7 @@ function done(hits,b=body) {
     const rec=start(b);
     finishRecord(rec,hits===null?null:known(hits));
     generationEnded();
-    return settings().log.find(e=>e.id===rec.id);
+    return state.log.find(e=>e.id===rec.id);
 }
 const url='/api/backends/chat-completions/generate';
 const tick=()=>new Promise(r=>setTimeout(r,10));
@@ -46,9 +46,9 @@ for(const [label,input,expected] of [
     ['too many cached',open(101),null],['zero denominator',open(0,0),null],
     ['null field',open(null),null],
 ]) test(label,()=>assert.deepEqual(normalizeUsage([input]),expected?{input:expected[0],cached:expected[1],write:expected[2]}:null));
-test('Google direct zero omission has a narrow exception',()=>{
+test('a missing Google cache counter stays unknown even on direct connections',()=>{
     const u={promptTokenCount:100};
-    assert.equal(normalizeUsage([u],{source:'makersuite',direct:true}).cached,0);
+    assert.equal(normalizeUsage([u],{source:'makersuite',direct:true}),null);
     assert.equal(normalizeUsage([u],{source:'makersuite',direct:false}),null);
     assert.equal(normalizeUsage([{...u,cachedContentTokenCount:-1}],{source:'makersuite',direct:true}),null);
 });
@@ -79,9 +79,9 @@ test('route changes, images, and tool calls suppress misleading comparisons',()=
     assert.equal(done(null,{...b,tools:[{}]}).q,null);
     assert.equal(done(null,{...b,messages:[{role:'user',content:[{type:'image_url'}]}]}).q,null);
 });
-test('default copy migration is once only, report excludes prompt, lore, chat and proxy names',()=>{
+test('legacy options cannot enable raw text export or logging',()=>{
     c.extensionSettings.give_me_my_cache={copyIncludesText:true};
-    assert.equal(settings().copyIncludesText,false);
+
     const b={...body,custom_url:'https://private-host.invalid/path?secret=private-key'};
     done(80,b);
     const content='lore-input-xyz'.repeat(5);
@@ -90,20 +90,20 @@ test('default copy migration is once only, report excludes prompt, lore, chat an
     assert.doesNotMatch(report,/private-|test-character|lore-input-xyz/);
     assert.doesNotMatch(JSON.stringify(settings()),/private-|lore-input-xyz/);
     settings().copyIncludesText=true;
-    assert.match(buildReport([e],true),/lore-input-xyz/);
+    assert.doesNotMatch(buildReport([e],true),/lore-input-xyz/);
     assert.doesNotMatch(buildReport([e],false),/lore-input-xyz/);
 });
 test('chart and logs ignore historical measurements and inferred ratios',()=>{
     const e=done(80);
-    settings().log=[{...e,p:null,c:null,q:100},e,{...e,v:1,p:0,c:0},{...e,rg:'other',p:10,c:10}];
-    assert.match(logHtml(),/실측 <b>80%/);
+    state.log=[{...e,p:null,c:null,q:100},e,{...e,v:1,p:0,c:0},{...e,rg:'other',p:10,c:10}];
+    assert.match(logHtml(),/최근 평균 적중률 <b>80%/);
     assert.match(logHtml(),/구버전 0%/);
 });
 test('disabled or switched chat rejects pending responses, even after re-enable',()=>{
     const rec=start();settings().enabled=false;resetSession();settings().enabled=true;
-    finishRecord(rec,known(80));assert.equal(settings().log.length,0);assert.equal(state.prev,null);
+    finishRecord(rec,known(80));assert.equal(state.log.length,0);assert.equal(state.prev,null);
     const another=start();c.chatId='chat-b';finishRecord(another,known(20));
-    assert.equal(settings().log.length,0); assert.equal(state.details.size,0);
+    assert.equal(state.log.length,0); assert.equal(state.details.size,0);
 });
 test('both end / message event orders attach to the correct response',()=>{
     for(const earlyEnd of [true,false]){
@@ -118,9 +118,9 @@ test('delayed first swipe cannot overwrite the active second swipe',()=>{
     m.swipe_id=1; m.swipes.push('next');m.mes='next';m.swipe_info.push({extra:{}});m.extra={};
     const second=start(body,'swipe');messageReceived(0);finishRecord(second,known(90));generationEnded();
     finishRecord(first,known(20));
-    assert.equal(getData(m).p,90);assert.equal(m.extra.gmc.p,90);
-    assert.equal(m.swipe_info[0].extra.gmc.p,20);
-    m.swipe_id=0;assert.equal(getData(structuredClone(m)).p,20);
+    assert.equal(getData(m).p,90);assert.equal(m.extra.gmc,undefined);
+    assert.equal(m.swipe_info[0].extra.gmc,undefined);
+    m.swipe_id=0;assert.equal(getData(m).p,20);assert.equal(getData(structuredClone(m)),null);
 });
 test('replaced message and ambiguous concurrent requests get no chip',()=>{
     const first=start();c.chat=[msg('first')];messageReceived(0);generationEnded();
@@ -130,7 +130,7 @@ test('replaced message and ambiguous concurrent requests get no chip',()=>{
 });
 test('stop cancels measurement and clears the next baseline',()=>{
     const rec=start();generationEnded(true);finishRecord(rec,known(55));
-    assert.equal(settings().log.length,0);assert.equal(state.prev,null);
+    assert.equal(state.log.length,0);assert.equal(state.prev,null);
 });
 test('response clone leaves JSON response, request and status unchanged',async()=>{
     const payload={usage:open(83)};const res=Response.json(payload);
@@ -138,13 +138,13 @@ test('response clone leaves JSON response, request and status unchanged',async()
     response=(u,o)=>{assert.equal(u,url);assert.equal(o,init);calls++;return res};
     generationStarted('normal');const output=await window.fetch(url,init);
     assert.equal(output,res);assert.deepEqual(await output.json(),payload);await tick();
-    assert.equal(calls,1);assert.equal(settings().log[0].p,83);
+    assert.equal(calls,1);assert.equal(state.log[0].p,83);
 });
 test('failed and quiet requests never become cache records',async()=>{
     response=()=>new Response('error',{status:500});generationStarted('normal');
     const init={body:JSON.stringify(body)};assert.equal((await window.fetch(url,init)).status,500);
     generationEnded();generationStarted('quiet');await window.fetch(url,init);
-    assert.equal(settings().log.length,0);assert.equal(state.prev,null);
+    assert.equal(state.log.length,0);assert.equal(state.prev,null);
 });
 test('long-running SSE can be disabled without aborting the host response',async()=>{
     let ctrl;
@@ -152,7 +152,7 @@ test('long-running SSE can be disabled without aborting the host response',async
     generationStarted('normal');const res=await window.fetch(url,{body:JSON.stringify({...body,stream:true})});
     const host=res.text();resetSession();const line='data: '+JSON.stringify({usage:open(77)})+'\n\n';
     ctrl.enqueue(new TextEncoder().encode(line));ctrl.close();assert.equal(await host,line);await tick();
-    assert.equal(state.details.size,0);assert.equal(settings().log.length,0);
+    assert.equal(state.details.size,0);assert.equal(state.log.length,0);
 });
 test('an old response cannot overwrite a new generation with identical output',()=>{
     const a=start();c.chat=[msg('same')];messageReceived(0);generationEnded();
@@ -170,7 +170,7 @@ test('a nested group start with no outgoing request does not swallow the reply',
     assert.equal(getData(c.chat[0]).p,38);
 });
 test('ordinary messages remain readable after delayed swipe_info creation',()=>{
-    const m={mes:'hello',extra:{},send_date:123};c.chat=[m];settings().persistChips=false;
+    const m={mes:'hello',extra:{},send_date:123};c.chat=[m];
     const rec=start();finishRecord(rec,known(70));messageReceived(0);
     m.swipe_id=0;m.swipe_info=[{send_date:123,extra:{}}];m.swipes=['hello'];
     assert.equal(getData(m).p,70);assert.equal(m.extra.gmc,undefined);
@@ -198,7 +198,7 @@ test('SillyTavern mock UI mounts, applies zero threshold, renders chip, toggles 
     const sandbox={window:win,document:doc,SillyTavern:global.SillyTavern,jQuery:fn=>fn(),
         setTimeout,clearTimeout,URL,Response,TextDecoder,console};
     vm.runInNewContext(fs.readFileSync(require.resolve('../index.js'),'utf8'),sandbox);
-    assert.equal(win.__GMC_TEST__,undefined);assert.equal(slots['#gmc_copyIncludesText'].checked,false);
+    assert.equal(win.__GMC_TEST__,undefined);assert.equal(slots['#gmc_copyIncludesText'],undefined);assert.equal(slots['#gmc_persistChips'],undefined);
     const warn=slots['#gmc_warnPct'];warn.value='0';warn.listeners.change();assert.equal(settings().warnPct,0);
     c.chat=[msg('a')];response=()=>Response.json({usage:open(72)});
     events.GENERATION_STARTED('normal',{},false);await win.fetch(url,{body:JSON.stringify(body)});
@@ -207,14 +207,14 @@ test('SillyTavern mock UI mounts, applies zero threshold, renders chip, toggles 
     let resolve;response=()=>new Promise(r=>resolve=r);events.GENERATION_STARTED('normal');
     const flight=win.fetch(url,{body:JSON.stringify(body)});
     const toggle=slots['#gmc_enabled'];toggle.checked=false;toggle.listeners.change();assert.equal(chips.length,0);
-    toggle.checked=true;toggle.listeners.change();assert.equal(chips.length,1);
+    toggle.checked=true;toggle.listeners.change();assert.equal(chips.length,0);
     resolve(Response.json({usage:open(1)}));await flight;await tick();
-    assert.equal(settings().log.length,1);assert.equal(getData(c.chat[0]).p,72);
+    assert.equal(chips.length,0);assert.equal(c.chat[0].extra.gmc,undefined);assert.equal(c.extensionSettings.give_me_my_cache.log,undefined);
 });
 test('single diagnostic does not include logs from other chats or models',()=>{
     const first=done(80);done(20,{...body,model:'unrelated-model'});
     assert.doesNotMatch(buildReport([first],true),/unrelated-model/);
-    assert.match(buildReport(settings().log,false),/unrelated-model/);
+    assert.doesNotMatch(buildReport(state.log,false),/unrelated-model/);
 });
 test('status color rules override all component fallback colors',()=>{
     const css=require('node:fs').readFileSync(require.resolve('../style.css'),'utf8');
@@ -223,4 +223,201 @@ test('status color rules override all component fallback colors',()=>{
             assert.ok(css.indexOf('.gmc-l-'+level+' { --gmc-c: var(--gmc-'+level+'); }')>css.indexOf('.gmc-'+component+' {'));
         }
     }
+});
+test('no chat writes, no log in settings, ignores prior persisted chip preference',()=>{
+    let saves=0;
+    c.saveChatDebounced=c.saveChat=c.saveSettingsDebounced=()=>saves++;
+    c.extensionSettings.give_me_my_cache={persistChips:true, copyIncludesText:true};
+    const m=msg('private-answer');c.chat=[m];
+    const snapshot=structuredClone(m);
+    const rec=start();messageReceived(0);finishRecord(rec,known(28));generationEnded();
+    assert.deepEqual(m,snapshot);
+    assert.equal(saves,0);
+    assert.equal(getData(m).p,28);
+    assert.equal(settings().log,undefined);
+    assert.doesNotMatch(JSON.stringify(c.extensionSettings),/test-model|private-|test-character/);
+    resetSession();
+    assert.equal(getData(m),null);
+    assert.deepEqual(state.log,[]);
+    assert.equal(state.details.size,0); assert.equal(state.prev,null);
+});
+test('diagnostics exclude raw names, free text, URLs, model, role, date and labels',()=>{
+    const text='PRIVATE prompt'.repeat(10);
+    const b={...body,model:'PRIVATE-model',chat_completion_source:'PRIVATE-source',reverse_proxy:'https://PRIVATE.example/path?key=PRIVATE',messages:[{role:'system',content:text}]};
+    done(90,b);
+    generationStarted('normal');state.activated=[{comment:'PRIVATE-lore',content:'PRIVATE-lore'.repeat(10)}];
+    const r=beginRecord({...b,messages:[{role:'system',content:state.activated[0].content}]},state.expectMain);
+    finishRecord(r,known(12));generationEnded();
+    const e=state.log[0], d=state.details.get(e.id);
+    assert.equal(d.culprit.kind,'lore');
+    assert.doesNotMatch(detailHtml(e),/PRIVATE-lore|PRIVATE prompt/);
+    d.role='PRIVATE-role'; d.stream='PRIVATE-stream';
+    for(const single of [true,false]){
+        const report=buildReport(state.log,single);
+        assert.doesNotMatch(report,/PRIVATE|test-character|chat-a|sk-123|\d{4}-\d{2}-\d{2}/);
+        assert.match(report,/로어북과 유사/);assert.match(report,/12%/);
+        assert.doesNotMatch(buildReport([{...e,i:'PRIVATE',c:'PRIVATE',p:'PRIVATE',q:'PRIVATE',gap:'PRIVATE',w:'PRIVATE'}],single),/PRIVATE/);
+    }
+});
+test('one missing measurement cannot attribute a cache miss to a text change',()=>{
+    done(90);
+    const e=done(null,{...body,messages:[{role:'system',content:'changed'}]});
+    assert.equal(e.cause,'noUsage');assert.equal(e.q,0);
+    assert.doesNotMatch(detailHtml(e),/원인 후보|옮기|설정 문제/);
+    assert.match(detailHtml(e),/0%라는 뜻은 아니에요/);
+});
+test('a high measured hit with changed text does not blame a lorebook',()=>{
+    done(90);
+    const e=done(89,{...body,messages:[{role:'system',content:'changed'}]});
+    state.details.get(e.id).culprit={label:'PRIVATE',kind:'lore'};
+    assert.equal(e.cause,'ok'); assert.doesNotMatch(detailHtml(e),/원인 후보|PRIVATE|옮기/);
+});
+test('non-unique matches including identical names are ambiguous',()=>{
+    const text='same repeated header '.repeat(6);
+    const entries=[1,2].map(i=>({comment:'same',content:text+i}));
+    assert.equal(api.findCulprit({kind:'prompt',breakAt:0,curSpan:text,prevSpan:''},entries,[],{},{}),null);
+});
+test('repeated writes are counted only for adjacent measured requests in one route',()=>{
+    function write(b=body){
+        const r=start(b);finishRecord(r,{input:5000,cached:0,write:4200});generationEnded();
+        return state.log[0];
+    }
+    const first=write();write();const third=write();
+    assert.match(detailHtml(third),/3회 연속 새로 저장/);
+    assert.doesNotMatch(detailHtml(first),/3회 연속/);
+    done(null);assert.doesNotMatch(detailHtml(write()),/연속 새로 저장/);
+    write();assert.doesNotMatch(detailHtml(write({...body,model:'second'})),/연속 새로 저장/);
+});
+test('recent report has at most 10 rows and no older raw data',()=>{
+    settings().logSize=10;
+    for(let i=0;i<12;i++)done(i);
+    assert.equal(state.log.length,10);assert.equal(state.details.size,10);
+    const report=buildReport([...state.log,...state.log],false);
+    assert.equal(report.split('\n').filter(line=>/^\| \d+ /.test(line)).length,10);
+});
+test('all copy buttons preview first, require confirmation and copy only the visible snapshot',async()=>{
+    const original=global.document;
+    const addedNavigator=typeof global.navigator==='undefined';
+    if(addedNavigator) global.navigator={};
+    const clipboard=Object.getOwnPropertyDescriptor(navigator,'clipboard');
+    const writes=[];
+    let panel;
+    function element() {
+        const buttons={};
+        return {
+            dataset:{},listeners:{},remove(){},addEventListener(k,f){this.listeners[k]=f},
+            querySelectorAll(){return []},
+            querySelector(k){
+                if(!k.startsWith('[data-')||!this.innerHTML.includes(k.slice(1,-1)))return null;
+                return buttons[k]??=element();
+            },
+        };
+    }
+    const click=k=>{const b=panel.querySelector('[data-gmc-'+k+']');return b.listeners.click({currentTarget:b})};
+    try {
+        global.document={...original,createElement:element,body:{appendChild(el){panel=el}}};
+        Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{writes.push(text)}}});
+        done(14);const e=done(25);done(30,{...body,model:'other-model'});
+        for(const action of ['copy','recent','copyall']){
+            if(action==='copyall')api.openLog();else api.openDetail(e);
+            const before=writes.length;
+            click(action);
+            assert.match(panel.innerHTML,/자동으로 보내지 않아요/);
+            assert.equal(writes.length,before);
+            click('back');
+            assert.equal(writes.length,before);
+            click(action);
+            const visible=panel.innerHTML.match(/<textarea[^>]*>([\s\S]*?)<\/textarea>/)[1];
+            assert.doesNotMatch(visible,/private-prompt|test-character|other-model|test-model/);
+            assert.match(visible,action==='copyall'?/30%/:/25%/);
+            if(action==='recent')assert.doesNotMatch(visible,/30%/);
+            assert.equal(visible.split('\n').filter(x=>/^\| \d+ /.test(x)).length,action==='recent'?2:1);
+            await click('confirm');
+            assert.equal(writes.length,before+1);assert.equal(writes.at(-1),visible);
+        }
+    }finally{
+        global.document=original;
+        if(clipboard)Object.defineProperty(navigator,'clipboard',clipboard);else delete navigator.clipboard;
+        if(addedNavigator)delete global.navigator;
+    }
+});
+test('a late chat change event cannot mix sessions or reuse previous prompt text',()=>{
+    done(75);
+    c.chatId='new-chat';
+    const e=done(20);
+    assert.equal(state.log.length,1);
+    assert.equal(state.details.size,1);
+    assert.equal(e.q,null);
+    assert.equal(e.cause,'first');
+});
+
+test('release number and beta label, packaged icon, short cache labels and report terms',()=>{
+    const fs=require('node:fs'), path=require('node:path');
+    const manifest=require('../manifest.json');
+    const css=fs.readFileSync(require.resolve('../style.css'),'utf8');
+    assert.equal(manifest.version,'0.1.2');
+    assert.match(manifest.display_name,/베타/);
+    const icon=css.match(/url\("\.\/([^"]+\.webp)"\)/)[1];
+    assert.equal(fs.readFileSync(path.join(__dirname,'..',icon)).toString('ascii',8,12),'WEBP');
+    const e=done(93);
+    assert.equal(displayLabel(e),'93%');
+    assert.equal(displayLabel({...e,p:null,q:95}),'일치 95%');
+    assert.equal(displayLabel({...e,p:null,q:null}),'측정 불가');
+    const html=detailHtml(e);
+    for(const label of ['캐시 적중률','재사용 토큰 / 전체 입력','앞부분 일치율','요청 간격','실제 캐시 적중률과 다를 수 있어요.']) assert.ok(html.includes(label));
+    assert.match(buildReport([e],true),/v0\.1\.2 베타/);
+    assert.match(buildReport([e],true),/재사용 \| 새로 저장 \| 캐시 적중률/);
+});
+
+test('wand gear shares the bound settings form, restores on close, log return, chat change and disable',()=>{
+    const vm=require('node:vm'),fs=require('node:fs');
+    const events={}, slots={}, keys={};
+    const el=()=>({
+        style:{},children:[],listeners:{},classList:{toggle(){}},dataset:{},innerHTML:'',
+        focus(){this.focused=true},setAttribute(k,v){this[k]=v},
+        addEventListener(k,f){this.listeners[k]=f},
+        click(){this.listeners.click({target:this})},
+        remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(x=>x!==this);this.parentElement=null},
+        appendChild(x){x.remove();this.children.push(x);x.parentElement=this},
+        querySelectorAll(k){return k==='[data-gmc-close]'?[this.querySelector(k)]:[]},
+        querySelector(k){
+            if(k.startsWith('#gmc_'))return slots[k]??=el();
+            return (this.nodes??={})[k]??=el();
+        },
+    });
+    const host=el(),menu=el(),home=el(),form=el(),body=el();
+    home.appendChild(form);
+    const doc={body,createElement:el,
+        addEventListener:(k,f)=>keys[k]=f,querySelectorAll:()=>[],
+        getElementById:k=>k==='extensions_settings'?host:k==='extensionsMenu'?menu:slots['#'+k],
+        querySelector:k=>k==='.gmc-preferences'?form:k==='.gmc-settings'?host.children[0]:null};
+    c.event_types=new Proxy({},{get:(_,k)=>k});
+    c.eventSource={on:(k,f)=>events[k]=f};
+    const sandbox={window:{fetch:()=>assert.fail('unexpected fetch')},document:doc,SillyTavern:global.SillyTavern,
+        jQuery:fn=>fn(),setTimeout,clearTimeout,console};
+    vm.runInNewContext(fs.readFileSync(require.resolve('../index.js'),'utf8'),sandbox);
+    const wand=menu.children[0], panel=()=>body.children[0];
+    assert.match(wand.innerHTML,/gmc-coin.*>내 캐시 내놔<\/span>/);
+    assert.match(host.children[0].innerHTML,/사용 안내서/);
+    const gear=()=>{
+        assert.match(panel().innerHTML,/data-gmc-settings aria-label="설정"/);
+        panel().querySelector('[data-gmc-settings]').click();
+        assert.match(panel().innerHTML,/내 캐시 내놔 설정/);
+        assert.equal(form.parentElement,panel().querySelector('.gmc-body'));
+        assert.equal(home.children.length,0);
+    };
+    wand.click();gear();
+    const theme=slots['#gmc_theme'];theme.value='light';theme.listeners.change();
+    assert.equal(settings().theme,'light');assert.match(panel().className,/gmc-theme-light/);
+    keys.keydown({key:'Escape'});
+    assert.equal(form.parentElement,home);assert.equal(body.children.length,0);
+    wand.click();gear();slots['#gmc_open_log'].click();
+    assert.equal(form.parentElement,home);gear();
+    panel().querySelector('[data-gmc-close]').click();
+    assert.equal(form.parentElement,home);
+    wand.click();gear();events.CHAT_CHANGED();
+    assert.equal(form.parentElement,home);
+    wand.click();gear();const toggle=slots['#gmc_enabled'];toggle.checked=false;toggle.listeners.change();
+    assert.equal(body.children.length,0);assert.equal(home.children.length,1);assert.equal(home.children[0],form);
+    assert.equal(host.children.length,1);
 });

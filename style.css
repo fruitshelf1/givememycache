@@ -186,3 +186,68 @@ body.gmc-off #gmc_wand { display: none !important; }
 .gmc-panel .gmc-body > * { flex-shrink: 0; }
 .gmc-ring small { white-space: nowrap; }
 .gmc-panel .gmc-body { min-height: 0; }
+
+.gmc-local summary { cursor: pointer; font-weight: 600; }
+.gmc-local[open] summary { margin-bottom: .65em; }
+.gmc-local p { overflow-wrap: anywhere; }
+.gmc-panel .gmc-copybox { min-height: 12em; height: 32vh; color: inherit; background: transparent; border: 1px solid var(--gmc-line); padding: .7em; border-radius: 8px; resize: vertical; }
+.gmc-panel .gmc-foot button { width: auto; height: auto; white-space: normal; }
+
+/* The coin loads from the installed extension, relative to this stylesheet. */
+.gmc-brand {
+    display: inline-flex;
+    align-items: center;
+    flex-direction: row;
+    gap: .4em;
+    min-width: 0;
+    flex-wrap: wrap;
+    word-break: keep-all;
+}
+.gmc-brand small {
+    padding: .1em .45em;
+    border: 1px solid currentColor;
+    border-radius: 1em;
+    font-size: .74em;
+    white-space: nowrap;
+}
+.gmc-coin, #gmc_wand .gmc-coin {
+    display: inline-block;
+    flex: 0 0 1.35em;
+    width: 1.35em;
+    height: 1.35em;
+    background: center / contain no-repeat url("./givememycache-icon-512.webp");
+}
+.gmc-panel .gmc-head .gmc-x {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 44px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0;
+    cursor: pointer;
+}
+.gmc-gear span { font-size: 1.45em; line-height: 1; }
+.gmc-guide { display: flex; align-items: center; gap: .7em; flex-wrap: wrap; margin: .6em 0; }
+.gmc-guide a { text-decoration: underline; text-underline-offset: .18em; }
+.gmc-settings .gmc-preferences { min-width: 0; overflow-wrap: anywhere; }
+.gmc-settings .gmc-preferences label { flex-wrap: wrap; word-break: keep-all; }
+.gmc-settings .gmc-preferences select,
+.gmc-settings .gmc-preferences input[type="number"] { min-width: 0; max-width: min(12em,100%); }
+.gmc-settings #gmc_open_log { width: auto; min-height: 40px; }
+/* Show all options when the shared controls are inside the gear dialog. */
+.gmc-panel .gmc-sub-drawer > .inline-drawer-toggle { display: none; }
+.gmc-panel .gmc-sub-drawer > .inline-drawer-content { display: block !important; height: auto !important; }
+.gmc-panel .gmc-preferences h4 { border-bottom: 1px solid var(--gmc-line); padding-bottom: .35em; }
+.gmc-panel .gmc-preferences label { min-height: 40px; }
+.gmc-panel .gmc-preferences select, .gmc-panel .gmc-preferences input[type="number"] {
+    color: var(--gmc-fg);
+    background-color: var(--gmc-bg);
+    min-height: 36px;
+}
+.gmc-panel .gmc-preferences a { color: inherit; }
+@media (max-width: 400px) {
+    .gmc-panel .gmc-head { padding: .55em .7em; gap: .35em; }
+    .gmc-panel .gmc-brand { font-size: .93em; }
+    .gmc-panel .gmc-sum { gap: .65em; }
+}
