@@ -1,0 +1,11 @@
+{
+  "display_name": "내 캐시 내놔 (Give Me My Cache) Beta",
+  "loading_order": 100,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "fruitshelf1",
+  "version": "0.1.0-beta",
+  "homePage": "https://github.com/fruitshelf1/givememycache"
+}
