@@ -1,6 +1,6 @@
 // 내 캐시 내놔 (Give Me My Cache) — SillyTavern extension (beta)
 // Shows how much of each chat reply's prompt was served from the provider's prompt cache,
-// Only display preferences and thresholds are persisted. Chat data stays in memory.
+// Session-only prompt comparison. Account-scoped measurement files and legacy local history.
 (function () {
     'use strict';
 
@@ -13,24 +13,43 @@
     const DEFAULTS = {
         enabled: true,
         chipSize: 'small',          // small | detail
-        chipPosition: 'buttons',    // buttons | bottom | meta
+        showGauge: true,
+        keepHistory: true,
         chipClick: 'detail',        // detail | mini
         showElapsed: false,
         theme: 'auto',              // auto | light | dark
-        ttlMode: 'auto',            // auto | manual
-        ttlMinutes: 5,
         warnPct: 30,
-        logSize: 50,
+        logSize: 30,
     };
 
     // ---------------------------------------------------------------- utils
     const ctx = () => SillyTavern.getContext();
+    // Only the gauge size is device-local. Reuse the old key to preserve size on upgrade.
+    const layoutKey = MODULE + '_layout_v1';
+    const defaultPixels = () => window.matchMedia?.('(pointer: coarse), (max-width: 700px)')?.matches ? 26 : 32;
+    const sizeOf = n => Math.max(20, Math.min(40, 2 * Math.round((Number(n) || defaultPixels()) / 2)));
+    let pixels;
+    function setGaugeSize(value) {
+        pixels = sizeOf(value);
+        try { window.localStorage.setItem(layoutKey, JSON.stringify({pixels})); } catch { /* session only */ }
+    }
+    function gaugeSize() {
+        if (pixels !== undefined) return pixels;
+        let stored;
+        try { stored = JSON.parse(window.localStorage.getItem(layoutKey)); } catch { /* private mode */ }
+        pixels = sizeOf(stored?.pixels);
+        if (stored && typeof stored === 'object' && Object.keys(stored).some(k => k !== 'pixels')) {
+            setGaugeSize(pixels);
+        }
+        return pixels;
+    }
     function settings() {
         const es = ctx().extensionSettings;
         if (!es[MODULE]) es[MODULE] = {};
         const s = es[MODULE];
-        if (s.logSize !== undefined && (!Number.isInteger(s.logSize) || s.logSize < 10 || s.logSize > 1000)) s.logSize = DEFAULTS.logSize;
+        if (s.logSize !== undefined && (!Number.isInteger(s.logSize) || s.logSize < 10 || s.logSize > 100 || s.logSize % 10 !== 0)) s.logSize = DEFAULTS.logSize;
         for (const [k, v] of Object.entries(DEFAULTS)) if (s[k] === undefined) s[k] = Array.isArray(v) ? [] : v;
+        if (!['small','detail'].includes(s.chipSize)) s.chipSize = 'small';
         return s;
     }
     const save = () => { try { ctx().saveSettingsDebounced(); } catch { /* ignore */ } };
@@ -41,7 +60,7 @@
         const s = Math.round(ms / 1000);
         return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
     };
-    const timeStr = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const timeStr = (t) => t == null ? '이전 세션' : new Date(t).toLocaleString([], { year:'numeric', month:'2-digit', day:'2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
     const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 
     function msgText(m) {
@@ -59,7 +78,10 @@
     }
     function chatKey() {
         const c = ctx();
-        return JSON.stringify([c.groupId ?? null, c.groupId == null ? c.characterId ?? null : null, c.chatId ?? null]);
+        const avatar = c.characters?.[c.characterId]?.avatar;
+        const owner = c.groupId != null && c.groupId !== '' ? ['group', c.groupId]
+            : ['character', avatar && avatar !== 'none' ? avatar : [c.characterId ?? null, c.name2 ?? null]];
+        return JSON.stringify([owner, c.chatId ?? null, c.chatMetadata?.integrity ?? null]);
     }
     function plainTextMessages(body) {
         return !body.tools?.length && !body.functions?.length
@@ -67,11 +89,6 @@
                 && !m.tool_calls && !m.function_call && !m.tool_call_id
                 && (typeof m.content === 'string' || (Array.isArray(m.content) && m.content.every(p => p?.type === 'text' && typeof p.text === 'string'))));
     }
-    function ttlMs() {
-        const s = settings();
-        return Math.max(1, Number(s.ttlMode === 'manual' ? s.ttlMinutes : 5) || 5) * 60000;
-    }
-
     // ---------------------------------------------------------------- state
     const state = {
         expectMain: null,          // generation waiting for its main request
@@ -83,7 +100,9 @@
         records: new Set(),        // in-flight records, including bound but unfinished ones
         epoch: 0,                  // invalidates callbacks on disable / chat switch
         genSeq: 0,
-        routeSession: Date.now() + '-' + Math.random().toString(36).slice(2),
+        routeSession: Math.random().toString(36) + Math.random().toString(36),
+        batch: Math.floor(Math.random() * Number.MAX_SAFE_INTEGER),
+        room: null, bindingSalt: '', loading: false, storageError: false,
         routeSeq: 0,
         activated: [],             // world info entries activated for the current generation
         details: new Map(),        // recId -> detail object (memory only, holds text snippets)
@@ -136,12 +155,26 @@
     // Read only the cloned response; preserve the exact Response object for SillyTavern.
     // Incremental SSE handling supports split chunks and standard multi-line data events.
     // Keep only the latest valid usage snapshot, not response texts or arbitrary raw usage.
+    function captureCounts(rec, list) {
+        if (!rec) return;
+        for (const u of list) {
+            const output = firstCount(u.completion_tokens,u.output_tokens,u.candidatesTokenCount);
+            if (output !== null) rec.output = output;
+            const total = firstCount(u.prompt_tokens, u.promptTokenCount,
+                u.cache_creation_input_tokens == null && u.cache_read_input_tokens == null ? u.input_tokens : null);
+            if (total > 0) rec.totalInput = total;
+            const write = firstCount(u.cache_creation_input_tokens, u.prompt_tokens_details?.cache_write_tokens,
+                u.input_tokens_details?.cache_write_tokens, u.prompt_tokens_details?.cache_creation_tokens);
+            if (write != null && (!total || write <= total)) rec.reportedWrite = write;
+        }
+    }
     async function readUsage(stream, isStream, rec = null) {
         if (!stream) return null;
         if (!isStream) {
             const obj = await new Response(stream).json();
             const found = [];
             collectUsage(obj, found);
+            captureCounts(rec,found);
             return normalizeUsage(found);
         }
         const reader = stream.getReader();
@@ -155,6 +188,7 @@
             try { obj = JSON.parse(value); } catch { return false; }
             const found = [];
             collectUsage(obj, found);
+            captureCounts(rec,found);
             const next = normalizeUsage(found);
             if (next && (!best || next.input >= best.input)) best = next;
             return true;
@@ -214,7 +248,7 @@
         const suf = cur[i] ? commonSuffix(a, b, Math.min(a.length, b.length) - c) : 0;
         const r = {
             total, same, ratio: total ? same / total : null, breakAt: i, count: cur.length, prevCount: prev.length,
-            role: prev[i].role, charAt: c,
+            role: cur[i]?.role ?? prev[i].role, charAt: c,
             prevSpan: a.slice(c, a.length - suf), curSpan: cur[i] ? b.slice(c, b.length - suf) : '',
             prevAround: a.slice(Math.max(0, c - 60), c + 240), curAround: cur[i] ? b.slice(Math.max(0, c - 60), c + 240) : '',
         };
@@ -244,6 +278,8 @@
         for (const e of prevActivated) test(e.content, e.comment || (Array.isArray(e.key) ? e.key[0] : e.key) || '이름 없는 항목', 'lore', 'prev');
         for (const [k, v] of Object.entries(curExt)) test(v, k, 'ext', 'cur');
         for (const [k, v] of Object.entries(prevExt)) test(v, k, 'ext', 'prev');
+        if (hits.length === 2 && hits[0].side !== hits[1].side && hits[0].kind === 'ext' &&
+            hits[1].kind === 'ext' && hits[0].label === hits[1].label) return {...hits[0], side:'both'};
         return hits.length === 1 ? hits[0] : null;
     }
     const EXT_NAMES = { '1_memory': '요약', '2_floating_prompt': '작가 노트', '3_vectors': '벡터 검색', '4_vectors_data_bank': 'Data Bank' };
@@ -269,19 +305,22 @@
         const out = [];
         const b = cmp && !cmp.first ? cmp.breakAt : -1;
         for (const g of groups) {
-            if (cmp?.first || cmp?.unsupported) { out.push({ label: g.label, state: 'unknown', w: weight(g.from, g.to) }); continue; }
-            if (b < 0 && cmp.prevCount < n && g.to > cmp.prevCount) {
-                const split = Math.max(g.from, cmp.prevCount);
-                if (split > g.from) out.push({ label: g.label, state: 'same', w: weight(g.from, split) });
-                out.push({ label: '추가', state: 'after', w: weight(split, g.to) });
-                continue;
+            const add = (from, to, state, special) => {
+                if (to <= from) return;
+                const label = special || (g.from === s && g.to === recentStart ? '대화 기록 ' + (to-from) + '개' : g.label);
+                out.push({ label, state, w: weight(from,to) });
+            };
+            if (cmp?.first || cmp?.unsupported) add(g.from,g.to,'unknown');
+            else if (b < 0 && cmp.prevCount < g.to) {
+                const split = Math.max(g.from,cmp.prevCount);
+                add(g.from,split,'same'); add(split,g.to,'after','추가');
+            } else if (b < 0 || g.to <= b) add(g.from,g.to,'same');
+            else if (g.from > b) add(g.from,g.to,'after');
+            else {
+                add(g.from,b,'same');
+                const lab = culprit ? (culprit.kind === 'lore' ? '로어북과 유사' : '확장 글과 유사') : (msgs[b]?.role === 'system' ? '바뀐 칸' : '바뀐 메시지');
+                add(b,b+1,'break',lab); add(b+1,g.to,'after');
             }
-            if (b < 0 || g.to <= b) { out.push({ label: g.label, state: 'same', w: weight(g.from, g.to) }); continue; }
-            if (g.from > b) { out.push({ label: g.label, state: 'after', w: weight(g.from, g.to) }); continue; }
-            if (b > g.from) out.push({ label: g.label, state: 'same', w: weight(g.from, b) });
-            const lab = culprit ? (culprit.kind === 'lore' ? '로어북과 유사' : '확장 글과 유사') : (msgs[b]?.role === 'system' ? '바뀐 칸' : '바뀐 메시지');
-            out.push({ label: lab, state: 'break', w: Math.max(2, weight(b, b + 1)) });
-            if (g.to > b + 1) out.push({ label: g.label, state: 'after', w: weight(b + 1, g.to) });
         }
         return out;
     }
@@ -289,11 +328,11 @@
     // ---------------------------------------------------------------- classification
     // Describe measurements separately from text changes. Never present a match as a cause.
     const CAUSES = {
-        first: { short: '첫 기록', title: '첫 기록이에요', desc: '비교할 이전 기록이 없어요. 설정은 그대로 두고 평소처럼 대화해 보세요.' },
+        first: { short: '첫 기록', title: '이번 비교의 첫 기록이에요', desc: '비교할 직전 요청의 글이 남아 있지 않아요. 설정은 그대로 두고 평소처럼 대화해 보세요.' },
         write: { short: '새로 저장', title: '이번에는 캐시를 새로 저장했어요', desc: '이번에 재사용한 토큰은 없어요. 다음 답장에서 재사용 토큰이 늘어나는지 보세요.' },
         ok: { short: '재사용', title: '캐시를 잘 사용하고 있어요', desc: '새로 보낸 글도 입력에 포함돼요. 100%를 맞추려고 설정을 바꿀 필요는 없어요.' },
         reroll: { short: '다시 생성', title: '답장을 다시 만들 때 캐시를 사용했어요', desc: '지금처럼 사용하셔도 돼요.' },
-        cold: { short: '긴 간격', title: '직전 요청과 시간 간격이 길었어요', desc: '설정한 참고 시간을 넘겼어요. 캐시가 실제로 만료됐는지는 알 수 없어요. 다음에 대화를 이어갈 때 재사용 토큰을 확인해 보세요.' },
+
         route: { short: '연결 변경', title: '모델이나 연결이 바뀌었어요', desc: '이전 연결과 비교하지 않았어요. 새 연결로 대화를 이어가면 다음 기록부터 비교할 수 있어요.' },
         dropped: { short: '대화 순서 변경', title: '이전 대화의 순서가 달라졌어요', desc: '예전 메시지를 지운 적이 없다면, 오래된 대화가 요청에서 빠지는지 아래 비교를 펼쳐 보세요. 원본 대화를 삭제할 필요는 없어요.' },
         lore: { short: '앞부분 변경', title: '앞부분에서 바뀐 글이 로어북과 비슷해요', desc: '아래 비교를 열어 어떤 항목인지 확인해 보세요. 이 변화가 적중률에 영향을 줬는지는 알 수 없으니 위치는 일단 그대로 두세요.' },
@@ -334,15 +373,13 @@
         const changed = !c.unsupported && c.breakAt >= 0;
         const candidate = changed && c.kind === 'prompt' ? (r.culprit?.kind || 'prompt') : changed ? c.kind : null;
         if (pct >= 70 && pct > settings().warnPct) return r.reroll ? 'reroll' : 'ok';
-        if ((!changed || c.kind === 'tail') && r.gapMs > (r.ttl || ttlMs()) && pct < 50) return 'cold';
+
         if (candidate && pct < 70 && pct <= settings().warnPct) return candidate;
         if (c.unsupported && pct === 0) return 'unknown';
         return pct <= settings().warnPct ? 'miss' : 'partial';
     }
     function levelOf(data) {
-        if (!isMeasured(data)) return 'neutral';
-        if (data.cause === 'cold') return 'warm';
-        if (data.cause === 'write' || data.cause === 'first' || data.cause === 'route') return 'neutral';
+        if (!isMeasured(data)) return prefixOf(data) == null ? 'idle' : 'neutral';
         if (data.p <= settings().warnPct) return 'bad';
         return data.p < 70 ? 'mid' : 'good';
     }
@@ -362,10 +399,13 @@
     function failRecord(rec) {
         if (state.prev?.id === rec.id) { state.prev = null; state.lastMainAt = 0; state.routeSeq++; }
         cancelRecord(rec);
+        scheduleGauge();
         if (state.active?.rec === rec) state.active.rec = null;
     }
     function resetSession() {
-        state.epoch++; state.routeSeq++;
+        state.epoch++; state.routeSeq++; listScroll = 0;
+        state.remote = null; state.syncError = false;
+        state.room = null; state.bindingSalt = ''; state.storageError = false; state.loading = false;
         for (const rec of state.records) cancelRecord(rec);
         state.expectMain = null; state.active = null; state.prev = null;
         state.lastMainAt = 0; state.activated = []; state.details.clear();
@@ -383,6 +423,8 @@
         try { body = JSON.parse(init.body); } catch { return origFetch(input, init); }
         if (!Array.isArray(body?.messages) || ['quiet', 'impersonate'].includes(body.type)) return origFetch(input, init);
         const gen = state.expectMain;
+        // Ignore explicitly tagged auxiliary calls, including extension analysis.
+        if (body.type && !['normal','swipe','regenerate','continue','append','appendFinal','group_chat','first_message', gen.type].includes(body.type)) return origFetch(input,init);
         if (gen.epoch !== state.epoch || gen.chatKey !== chatKey()) return origFetch(input, init);
         state.expectMain = null;
         let rec;
@@ -419,16 +461,16 @@
         const cmp = comparable && !routeChanged && (!prev || prev.comparable)
             ? compare(prev?.msgs, msgs) : { first: !prev, unsupported: true, total: 0, ratio: null, breakAt: -1 };
         const rec = {
-            id: `${now}-${++state.seq}`, at: now, genType: gen.type, genId: gen.id,
+            id: digest(state.routeSession + ':' + (++state.seq)), seq: state.seq, at: now, genType: gen.type, genId: gen.id,
             epoch: state.epoch, chatKey: chatKey(),
             reroll: gen.type === 'swipe' || gen.type === 'regenerate',
             model: body.model || body.chat_completion_source || '?', source: body.chat_completion_source || '',
             routeChanged,
-            // A session-local group keeps proxy addresses out of persistent storage.
-            routeGroup: state.routeSession + '-' + (state.routeSeq + (routeChanged ? 1 : 0)),
-            stream: !!body.stream, ttl: ttlMs(),
+            routeGroup: state.remote ? digest('route:' + state.remote.room + route) :
+                digest(state.routeSession + '-' + (state.routeSeq + (routeChanged ? 1 : 0))),
+            stream: !!body.stream,
             gapMs: state.lastMainAt ? now - state.lastMainAt : 0,
-            cmp, msgs, usage: null, done: false, attached: false, target: null,
+            priorTokens: routeChanged ? null : prev?.tokens, cmp, msgs, usage: null, done: false, attached: false, target: null,
         };
         if (routeChanged) state.routeSeq++;
         rec.culprit = findCulprit(cmp, curAct, prev?.activated || [], curExt, prev?.ext || {});
@@ -436,6 +478,7 @@
         state.lastMainAt = now;
         gen.rec = rec;
         state.records.add(rec);
+        scheduleGauge();
         return rec;
     }
 
@@ -452,18 +495,24 @@
             breakAt: rec.cmp.breakAt, count: rec.cmp.count, prevCount: rec.cmp.prevCount, role: rec.cmp.role,
             culprit: rec.culprit, stream: rec.stream,
         });
+        rec.facts = comparisonFacts(rec);
         delete rec.msgs; delete rec.cmp; delete rec.culprit;
+        if (state.prev?.id === rec.id) state.prev.tokens = rec.usage?.input ?? rec.totalInput;
         pushLog(rec);
         tryAttach(rec);
         state.records.delete(rec);
+        if (!rec.attached) saveRow(findLogEntry(rec.id));
+        scheduleGauge();
     }
 
     // ---------------------------------------------------------------- attach to messages
     function recToData(rec) {
         return {
-            id: rec.id, at: rec.at, model: rec.model, source: rec.source, p: rec.p, q: rec.q, cause: rec.cause,
-            i: rec.usage?.input ?? null, c: rec.usage?.cached ?? null, w: rec.usage?.write ?? null,
-            gap: rec.gapMs || 0, ttl: rec.ttl, rg: rec.routeGroup, v: 2,
+            id: rec.id, seq: rec.seq, batch: state.batch, at: rec.at, model: rec.model, source: rec.source, p: rec.p, q: rec.q, cause: rec.cause,
+            i: rec.usage?.input ?? rec.totalInput ?? null, c: rec.usage?.cached ?? null,
+            w: rec.usage ? rec.usage.write ?? null : rec.reportedWrite ?? null,
+            o: rec.output ?? null, facts: rec.facts,
+            gap: rec.gapMs || 0, rg: rec.routeGroup, v: 2,
         };
     }
     function generationStarted(type, _opts, dryRun) {
@@ -472,9 +521,9 @@
         const key = chatKey();
         if (state.sessionChat !== null && state.sessionChat !== key) {
             resetSession(); closeOverlay();
-            document.querySelectorAll('.gmc-mini, #chat .gmc-chip').forEach(el => el.remove());
+            document.querySelectorAll('.gmc-mini').forEach(el => el.remove());
         }
-        state.sessionChat = key;
+        if (state.sessionChat === null) loadHistory();
         // A new generation must not inherit a prior generation's message or unconsumed request.
         const ambiguous = !!state.active?.rec && !state.active.ended && !state.active.rec.target;
         const gen = { id: ++state.genSeq, type: type || 'normal', epoch: state.epoch,
@@ -497,13 +546,14 @@
         let owners = state.owners.get(msg);
         if (!owners) { owners = new Map(); state.owners.set(msg, owners); }
         owners.set(sid, rec.id);
-        rec.target = { msg, sid, text: msg.mes ?? msg.swipes?.[sid], genId: msg.extra?.gen_id };
+        rec.target = { msg, sid, stamp: stampOf(msg, sid), text: msg.mes ?? msg.swipes?.[sid], genId: msg.extra?.gen_id };
         tryAttach(rec);
         if (gen.ended && state.active === gen) state.active = null;
     }
     function generationEnded(stopped = false) {
         const gen = state.active;
         if (!gen) return;
+        scheduleGauge();
         gen.ended = true; state.expectMain = null; state.activated = [];
         // Streaming can emit GENERATION_ENDED immediately before MESSAGE_RECEIVED.
         // Keep only that specific tail message eligible until the next event loop turn.
@@ -521,31 +571,454 @@
         if (!rec?.done || rec.attached || !rec.target || !valid(rec)) return;
         const { msg, sid, text, genId } = rec.target;
         if (state.owners.get(msg)?.get(sid) !== rec.id) return;
-        const id = (ctx().chat || []).indexOf(msg);
-        if (id < 0 || msg.is_user || msg.is_system) return;
-        const currentText = sid === swipeIdOf(msg) ? msg.mes ?? msg.swipes?.[sid] : msg.swipes?.[sid];
+        const chat = ctx().chat || [];
+        if ((chat.at(-1) !== msg && !chat.includes(msg)) || msg.is_user || msg.is_system) return;
+        if (rec.target.stamp !== stampOf(msg, sid)) return;
+        const currentText = selectedText(msg, sid);
         if (currentText !== text) return;
         const storedGenId = msg.swipe_info?.[sid]?.extra?.gen_id ?? (sid === swipeIdOf(msg) ? msg.extra?.gen_id : undefined);
         if (genId != null && storedGenId != null && genId !== storedGenId) return;
         rec.attached = true;
-        setData(msg, recToData(rec), sid);
-        renderChip(id);
+        const data = findLogEntry(rec.id);
+        if (!data) return;
+        setData(msg, data, sid);
+        saveRow(data);
+        renderGauge();
     }
     function swipeIdOf(msg) { return Number.isInteger(msg?.swipe_id) ? msg.swipe_id : 0; }
+    // ST may write swipe_info only after MESSAGE_RECEIVED. The selected swipe's
+    // top-level fields are authoritative until then. Never use mesId as an identity.
+    function stampOf(msg, sid) {
+        const info = msg.swipe_info?.[sid];
+        const active = sid === swipeIdOf(msg);
+        const field = k => active ? msg[k] ?? info?.[k] : info?.[k];
+        const stamp = [field('send_date'), field('gen_started'), field('gen_finished')];
+        return stamp.some(x => x != null && x !== '') ? JSON.stringify(stamp) : '';
+    }
+    function selectedText(msg, sid) {
+        return sid === swipeIdOf(msg) ? msg.mes ?? msg.swipes?.[sid] : msg.swipes?.[sid];
+    }
+    function answerKey(msg, sid) {
+        const stamp = stampOf(msg, sid), text = selectedText(msg, sid);
+        if (!stamp || typeof text !== 'string' || !text.length) return '';
+        return digest(JSON.stringify([state.bindingSalt, state.sessionChat, stamp, text]));
+    }
     function setData(msg, data, sid = swipeIdOf(msg)) {
-        let m = state.mem.get(msg); if (!m) { m = {}; state.mem.set(msg, m); }
-        m[sid] = { data, swipe: msg.swipe_info?.[sid], timestamp: msg.swipe_info?.[sid]?.send_date ?? msg.send_date };
+        let slots = state.mem.get(msg);
+        if (!slots) { slots = new Map(); state.mem.set(msg, slots); }
+        data.bind = answerKey(msg, sid);
+        slots.set(sid, { id: data.id, swipe: msg.swipe_info?.[sid], stamp: stampOf(msg, sid),
+            textKey: digest(selectedText(msg, sid) ?? '') });
     }
     function getData(msg) {
-        if (!msg) return null;
+        if (!msg || state.sessionChat !== chatKey()) return null;
         const sid = swipeIdOf(msg);
-        const m = state.mem.get(msg);
-        const slot = m?.[sid];
-        if (slot && slot.swipe === msg.swipe_info?.[sid] &&
-            slot.timestamp === (msg.swipe_info?.[sid]?.send_date ?? msg.send_date)) return slot.data;
-        // ST may create swipe_info only after MESSAGE_RECEIVED.
-        if (slot && !slot.swipe && slot.timestamp === (msg.swipe_info?.[sid]?.send_date ?? msg.send_date)) return slot.data;
-        return null;
+        const slot = state.mem.get(msg)?.get(sid);
+        if (slot && (!slot.swipe || slot.swipe === msg.swipe_info?.[sid]) &&
+            slot.stamp === stampOf(msg, sid) && slot.textKey === digest(selectedText(msg, sid) ?? '')) {
+            return findLogEntry(slot.id) || null;
+        }
+        if (!state.log.length) return null;
+        const key = answerKey(msg, sid);
+        if (!key) return null;
+        const matches = state.log.filter(e => e.bind === key);
+        if (matches.length !== 1) return null;
+        // Duplicate swipe data cannot be reliably distinguished after reload.
+        if (msg.swipes?.some((text, i) => i !== sid && text === selectedText(msg,sid)
+            && stampOf(msg,i) === stampOf(msg,sid))) return null;
+        return matches[0];
+    }
+
+    // Numeric history. Neither the account seed nor the source strings go into IndexedDB.
+    // Use a synchronous digest for small identity tuples, including on LAN HTTP where
+    // crypto.subtle is unavailable. Only the selected reply is hashed, never the transcript.
+    const K256 = [
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+    ];
+    function digest(value) {
+        const bytes = new TextEncoder().encode(value);
+        const buf = new Uint8Array(Math.ceil((bytes.length + 9) / 64) * 64);
+        buf.set(bytes); buf[bytes.length] = 128;
+        const view = new DataView(buf.buffer);
+        view.setUint32(buf.length - 8, Math.floor(bytes.length / 0x20000000));
+        view.setUint32(buf.length - 4, bytes.length * 8);
+        const words = new Uint32Array(64);
+        const H = new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
+        const rot = (x,n) => (x >>> n) | (x << (32-n));
+        for (let off = 0; off < buf.length; off += 64) {
+            let [a,b,c,d,e,f,g,h] = H;
+            for (let i = 0; i < 64; i++) {
+                if (i < 16) words[i] = view.getUint32(off + i * 4);
+                else {
+                    const x = words[i-15], y = words[i-2];
+                    words[i] = words[i-16] + (rot(x,7)^rot(x,18)^(x>>>3)) + words[i-7] + (rot(y,17)^rot(y,19)^(y>>>10));
+                }
+                const p = h + (rot(e,6)^rot(e,11)^rot(e,25)) + ((e&f)^(~e&g)) + K256[i] + words[i];
+                const q = (rot(a,2)^rot(a,13)^rot(a,22)) + ((a&b)^(a&c)^(b&c));
+                h=g; g=f; f=e; e=(d+p)|0; d=c; c=b; b=a; a=(p+q)|0;
+            }
+            [a,b,c,d,e,f,g,h].forEach((v,i) => { H[i] += v; });
+        }
+        return Array.from(H, x => x.toString(16).padStart(8,'0')).join('');
+    }
+    function storageKey(all = false) {
+        const c = ctx();
+        if (!all && !c.chatId) return null;
+        const key = MODULE + '_scope';
+        let salt = c.accountStorage?.getItem(key) || settings().scope;
+        if (!salt) {
+            salt = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8,'0')).join('');
+            if (c.accountStorage) c.accountStorage.setItem(key, salt);
+            else { settings().scope = salt; save(); }
+        }
+        if (!all) state.bindingSalt = digest('answers:' + salt);
+        const owner = digest('owner:' + salt);
+        return all ? [owner] : [owner, digest(salt + chatKey())];
+    }
+    let database, queue = Promise.resolve();
+    function openDatabase() {
+        if (!database) database = new Promise((resolve, reject) => {
+            const req = window.indexedDB.open('give_me_my_cache_v1', 1);
+            req.onupgradeneeded = () => req.result.createObjectStore('rooms');
+            req.onerror = req.onblocked = () => reject(new Error('Storage unavailable'));
+            req.onsuccess = () => {
+                const db = req.result;
+                db.onversionchange = () => { db.close(); database = null; };
+                resolve(db);
+            };
+        });
+        return database;
+    }
+    // Read/modify/write within one transaction. Queue operations in event order, so
+    // a write in A precedes the reload of A even on a rapid A -> B -> A switch.
+    function transaction(key, change) {
+        return openDatabase().then(db => new Promise((resolve, reject) => {
+            const tx = db.transaction('rooms', change ? 'readwrite' : 'readonly');
+            const rooms = tx.objectStore('rooms');
+            let result;
+            tx.oncomplete = () => resolve(result);
+            tx.onabort = tx.onerror = () => reject(new Error('Storage operation failed'));
+            if (change === 'clear') {
+                rooms.delete(key.length === 1 ? IDBKeyRange.bound(key, [key[0], []]) : key);
+                return;
+            }
+            const req = rooms.get(key);
+            req.onsuccess = () => {
+                result = Array.isArray(req.result) ? req.result : [];
+                if (change) rooms.put(change(result), key);
+            };
+        }));
+    }
+    function storeJob(key, change, epoch = state.epoch) {
+        const pending = queue.then(() => {
+            if (!change && epoch !== state.epoch) return [];
+            return transaction(key, change);
+        });
+        queue = pending.catch(() => {
+            database = null;
+            if (epoch === state.epoch) { state.storageError = true; updateStatus(); refreshLogIfOpen(); }
+        });
+        return pending;
+    }
+    const numeric = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
+    // Slot 5 was the old time warning. Keep subsequent persisted codes stable.
+    const codes = ['unknown','first','write','ok','reroll','miss','route','dropped','lore','ext','prompt','edited','tail','miss','partial','noUsage'];
+    function pack(row) {
+        return {
+            id: row.id, bind: row.bind || '', rg: row.rg, seq: row.seq, batch: numeric(row.batch),
+            i: numeric(row.i), c: numeric(row.c), w: numeric(row.w), q: numeric(row.q),
+            gap: numeric(row.gap), code: Math.max(0, codes.indexOf(row.cause)),
+        };
+    }
+    function unpack(r) {
+        if (!r || !/^[a-f0-9]{64}$/.test(r.id) || !/^[a-f0-9]{64}$/.test(r.rg)
+            || (r.bind && !/^[a-f0-9]{64}$/.test(r.bind)) || !numeric(r.seq)) return null;
+        const i = numeric(r.i), c = numeric(r.c), q = numeric(r.q);
+        if (c != null && (!i || c > i)) return null;
+        return { id: r.id, bind: r.bind, rg: r.rg, seq: r.seq, i, c, w: numeric(r.w), gap: numeric(r.gap), v: 2, p: i && c != null ? Math.round(c / i * 100) : null,
+            cause: codes[numeric(r.code)] || 'unknown', model: '저장된 기록', source: '', at: null,
+            q: q <= 100 ? q : null };
+    }
+    // SillyTavern scopes /user/files to the authenticated account. A catalog
+    // contains opaque room/writer IDs only. Never upload extension settings.
+    const catalogName = 'gmc_history_v2_index.json';
+    const fileTag = 'gmc-history/2';
+    const isKey = x => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x);
+    const validLimit = n => Number.isInteger(n) && n >= 10 && n <= 100 && n % 10 === 0;
+    const canSync = () => typeof ctx().getRequestHeaders === 'function';
+    const serverName = (room,writer) => 'gmc_history_v2_' + digest(room+writer) + '.json';
+    const byTime = (a,b) => b.at - a.at || b.seq - a.seq || a.id.localeCompare(b.id);
+    let syncQueue = Promise.resolve(), deviceToken;
+    function writerKey() {
+        if (deviceToken) return deviceToken;
+        const key = MODULE+'_writer';
+        try { deviceToken = window.localStorage.getItem(key); } catch { /* temporary browser */ }
+        if (!isKey(deviceToken)) {
+            deviceToken = digest(state.routeSession+'writer');
+            try { window.localStorage.setItem(key,deviceToken); } catch { /* session only */ }
+        }
+        return deviceToken;
+    }
+    function sessionRemote() {
+        const room = digest('gmc/room/v2/' + chatKey());
+        return {room, writer:digest(room + writerKey()), epoch:state.epoch, pending:new Map(), reading:false};
+    }
+    function toWire(row) {
+        return {...pack(row), at:numeric(row.at), model:modelId(row.model), o:numeric(row.o), facts:cleanFacts(row.facts)};
+    }
+    function fromWire(raw) {
+        const row = unpack(raw);
+        if (!row || !numeric(raw.at) || !isKey(raw.id) || !isKey(raw.rg) || (raw.bind && !isKey(raw.bind))) return null;
+        return {...row, at:raw.at, batch:numeric(raw.batch), model:modelId(raw.model), o:numeric(raw.o), facts:cleanFacts(raw.facts)};
+    }
+    async function serverFile(name, action='read', value) {
+        if (!/^gmc_history_v2_(index|[a-f0-9]{64})\.json$/.test(name)) throw new Error('invalid file');
+        const read = action==='read';
+        const url = read ? '/user/files/'+name : '/api/files/'+action;
+        const ctrl = new AbortController(), timer = setTimeout(()=>ctrl.abort(),8000);
+        try {
+            const init = {method:read?'GET':'POST',cache:'no-store',credentials:'same-origin',redirect:'error',signal:ctrl.signal};
+            if (!read) {
+                init.headers = ctx().getRequestHeaders();
+                const body = {path:'user/files/'+name};
+                if (action==='upload') {
+                    const bytes = new TextEncoder().encode(JSON.stringify({tag:fileTag,...value}));
+                    let binary = '';
+                    for (let i=0;i<bytes.length;i+=8192) binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
+                    init.body = JSON.stringify({name,data:btoa(binary)});
+                } else init.body = JSON.stringify(body);
+            }
+            const res = await origFetch(url,init);
+            if (res.status===404 && action!=='upload') return null;
+            if (!res.ok) throw new Error('server storage');
+            if (read) {
+                const data = await res.json();
+                if (data?.tag !== fileTag) throw new Error('foreign file');
+                return data;
+            }
+        } finally { clearTimeout(timer); }
+    }
+    async function catalog() {
+        const value = await serverFile(catalogName);
+        if (!value) return {rooms:{},limit:settings().logSize};
+        if (!validLimit(value.limit) || !value.rooms || Array.isArray(value.rooms) ||
+            typeof value.rooms !== 'object' || Object.entries(value.rooms).some(([k,v])=>!isKey(k)||!Array.isArray(v)||!v.every(isKey)))
+            throw new Error('invalid catalog');
+        return {rooms:value.rooms,limit:value.limit};
+    }
+    // Re-read before an index change and verify after it. A registration is
+    // required only on the first measurement in a room on each browser.
+    async function changeCatalog(change, check) {
+        for (let n=0;n<4;n++) {
+            const data = await catalog();
+            if (check(data)) return data;
+            change(data);
+            await serverFile(catalogName,'upload',data);
+            await new Promise(resolve=>setTimeout(resolve,50+Math.random()*70));
+            const verified = await catalog();
+            if (check(verified)) return verified;
+        }
+        throw new Error('index conflict');
+    }
+    async function readShard(room,w) {
+        const data = await serverFile(serverName(room,w));
+        if (!data) return [];
+        if (data.room!==room || data.writer!==w || !Array.isArray(data.rows)) throw new Error('invalid room');
+        const rows = data.rows.map(fromWire);
+        if (rows.some(r=>!r)) throw new Error('invalid record');
+        return rows;
+    }
+    // Merge IDs, never a stale copy of a whole log. Recheck the exact deletion
+    // candidates on a fresh read when trimming another device's records.
+    async function updateShard(room,w,updates,expired=new Set(),limit=100) {
+        const name = serverName(room,w);
+        const commit = async () => {
+            for (let i=0;i<3;i++) {
+                const before = await readShard(room,w);
+                const rows = new Map(before.map(r=>[r.id,r]));
+                updates.forEach(r=>rows.set(r.id,r));
+                expired.forEach(id=>rows.delete(id));
+                const next = [...rows.values()].sort(byTime).slice(0,limit);
+                if (!updates.length && next.length===before.length) return next;
+                await serverFile(name,'upload',{room,writer:w,rows:next.map(toWire)});
+                const check = await readShard(room,w);
+                if (next.every(r=>check.some(x=>x.id===r.id && (!r.bind || x.bind===r.bind)))) return check;
+            }
+            throw new Error('write conflict');
+        };
+        return globalThis.navigator?.locks?.request ? navigator.locks.request(name,commit) : commit();
+    }
+    function mergeHistory(rows,limit) {
+        const unique = new Map();
+        for (const row of rows) if (!unique.has(row.id) || row.bind) unique.set(row.id,row);
+        return [...unique.values()].sort(byTime).slice(0,limit);
+    }
+    async function syncRoom(session) {
+        const {room,writer,pending} = session;
+        const updates = [...pending.values()];
+        let info = await catalog();
+        const registered = data => !!data.rooms[room]?.includes(writer);
+        const register = data => (data.rooms[room] ??= []).push(writer);
+        if (updates.length && !registered(info)) info = await changeCatalog(register,registered);
+        const shards = new Map();
+        const writers = [...new Set(info.rooms[room] || [])];
+        await Promise.all(writers.map(async w=>{
+            const rows = w===writer && updates.length ? await updateShard(room,w,updates,new Set(),info.limit) : await readShard(room,w);
+            shards.set(w,rows);
+        }));
+        const merged = mergeHistory([...shards.values()].flat(),info.limit);
+        const keep = new Set(merged.map(r=>r.id));
+        for (const [w,rows] of shards) {
+            const expired = new Set(rows.filter(r=>!keep.has(r.id)).map(r=>r.id));
+            if (expired.size) await updateShard(room,w,[],expired);
+        }
+        updates.forEach(r=>{if (pending.get(r.id)===r) pending.delete(r.id);});
+        if (state.remote!==session || state.sessionChat!==chatKey()) return;
+        const s = settings();
+        s.logSize = info.limit;
+        const select = document.getElementById('gmc_logSize');
+        if (select) select.value=String(info.limit);
+        const local = new Map(state.log.map(r=>[r.id,r]));
+        const live = merged.map(row=>local.get(row.id) || row);
+        for (const id of pending.keys()) if (local.has(id)) live.push(local.get(id));
+        state.log = mergeHistory(live,info.limit);
+        for (const id of state.details.keys()) if (!findLogEntry(id)) state.details.delete(id);
+    }
+    function serverJob(session, task, destructive=false) {
+        const epoch = session?.epoch ?? state.epoch;
+        const run = async () => {
+            try {
+                await task();
+                if (state.epoch===epoch) state.syncError=false;
+            } catch {
+                if (destructive) alert('서버의 기록 변경을 완료하지 못했어요. 연결을 확인하고 다시 시도해 주세요.');
+                if (state.epoch===epoch) state.syncError=true;
+            } finally {
+                if (state.epoch===epoch) {
+                    state.loading=false;
+                    updateStatus(); refreshLogIfOpen(); renderGauge();
+                }
+            }
+        };
+        syncQueue = syncQueue.then(run,run);
+        return syncQueue;
+    }
+    function syncHistory(row) {
+        const session = state.remote;
+        if (!session || !settings().enabled || !settings().keepHistory) return;
+        if (row) {
+            const packed = fromWire(toWire(row));
+            if (!packed) { state.syncError=true; updateStatus(); return; }
+            session.pending.set(row.id,packed);
+            for (const id of session.pending.keys()) if (!findLogEntry(id)) session.pending.delete(id);
+        }
+        if (session.queued) return;
+        session.queued=true;
+        serverJob(session,async()=>{
+            // Coalesce a MESSAGE_RECEIVED binding with an early usage snapshot.
+            if ([...session.pending.values()].some(r=>!r.bind)) await new Promise(resolve=>setTimeout(resolve,90));
+            session.queued=false;
+            if (state.remote!==session && !session.pending.size) return;
+            await syncRoom(session);
+        });
+    }
+    async function removeServerHistory(room) {
+        const data = await catalog();
+        const targets = room ? [room] : Object.keys(data.rooms);
+        for (const key of targets) {
+            for (const writer of data.rooms[key] || []) {
+                const file = serverName(key,writer);
+                if (await serverFile(file)) await serverFile(file,'delete');
+            }
+        }
+        await changeCatalog(d=>{
+            for (const k of targets) {
+                const keep = (d.rooms[k]||[]).filter(w=>!data.rooms[k]?.includes(w));
+                if (keep.length) d.rooms[k]=keep; else delete d.rooms[k];
+            }
+        },d=>targets.every(k=>!(d.rooms[k]||[]).some(w=>data.rooms[k]?.includes(w))));
+    }
+
+    function saveRow(row) {
+        if (state.remote && row && state.log.includes(row)) { syncHistory(row); return; }
+        if (!state.room || !settings().keepHistory || !row || !state.log.includes(row)) return;
+        const entry = pack(row), limit = settings().logSize;
+        storeJob(state.room, rows => {
+            const idx = rows.findIndex(r => r.id === entry.id);
+            if (idx >= 0) rows[idx] = entry;
+            else {
+                let at = 0;
+                while (at < rows.length && rows[at].batch === entry.batch && rows[at].seq > entry.seq) at++;
+                rows.splice(at, 0, entry);
+            }
+            return rows.slice(0, limit);
+        });
+    }
+    function loadHistory() {
+        const s = settings(), epoch = state.epoch;
+        state.sessionChat = chatKey();
+        if (!s.enabled || !s.keepHistory || !ctx().chatId) return;
+        if (canSync()) {
+            state.remote = sessionRemote();
+            state.bindingSalt = state.remote.room;
+            state.loading = true;
+            syncHistory();
+            return;
+        }
+        try {
+            if (!window.indexedDB) throw new Error();
+            state.room = storageKey();
+        } catch { state.storageError = true; updateStatus(); return; }
+        state.loading = true;
+        storeJob(state.room).then(rows => {
+            if (state.epoch !== epoch || state.sessionChat !== chatKey()) return;
+            const ids = new Set(state.log.map(r => r.id));
+            for (const raw of rows.slice(0, s.logSize)) {
+                const row = unpack(raw);
+                if (row && !ids.has(row.id)) { state.log.push(row); ids.add(row.id); }
+            }
+            trimLog();
+            if (rows.length > s.logSize) storeJob(state.room, old => old.slice(0, s.logSize));
+        }).catch(() => {}).finally(() => {
+            if (state.epoch !== epoch) return;
+            state.loading = false;
+            updateStatus(); refreshLogIfOpen(); renderGauge();
+        });
+    }
+    function clearHistory(all) {
+        const key = all ? '현재 계정의 모든 채팅방' : '현재 채팅방';
+        if (!confirm(key + '의 측정 기록을 지울까요? ' + (canSync()?'연결된 다른 기기에서도 삭제돼요. ':'') + '대화와 설정은 그대로 남아요.')) return;
+        resetSession(); state.sessionChat = chatKey();
+        if (canSync()) {
+            const remote = sessionRemote();
+            if (settings().keepHistory && settings().enabled && ctx().chatId) {
+                state.remote = remote; state.bindingSalt = remote.room;
+            }
+            serverJob(remote,async()=>{
+                await removeServerHistory(all ? null : remote.room);
+            },true);
+            // Clear legacy local data on this device, without creating a new salt.
+            if ((ctx().accountStorage?.getItem(MODULE+'_scope') || settings().scope)) {
+                const salt = state.bindingSalt;
+                const target = storageKey(all);
+                state.bindingSalt = salt;
+                if (target) storeJob(target,'clear');
+            }
+            updateStatus(); refreshLogIfOpen(); renderGauge(); return;
+        }
+        try {
+            const target = storageKey(all);
+            if (target) storeJob(target, 'clear').catch(() => alert('브라우저에 남은 기록을 지우지 못했어요. 저장소 권한을 확인해 주세요.'));
+            if (settings().enabled && settings().keepHistory) state.room = storageKey();
+        } catch { state.storageError = true; alert('브라우저에 남은 기록을 지우지 못했어요.'); }
+        updateStatus(); refreshLogIfOpen(); renderGauge();
     }
 
     // ---------------------------------------------------------------- log
@@ -554,13 +1027,15 @@
     }
     function pushLog(rec) {
         if (!valid(rec)) return;
-        state.log.unshift(recToData(rec));
-        state.log.sort((a, b) => b.at - a.at);
+        // Restored rows are already in request order. Their sequence counters
+        // belong to different page loads and must not be sorted against one another.
+        const i = state.log.findIndex(row => row.at == null || row.at < rec.at || (row.at === rec.at && row.seq < rec.seq));
+        state.log.splice(i < 0 ? state.log.length : i, 0, recToData(rec));
         trimLog();
         updateStatus(); refreshLogIfOpen();
     }
     function relevantRows(data) {
-        return data?.rg ? state.log.filter(e => e.rg === data.rg && e.model === data.model && e.source === data.source) : [];
+        return data?.rg ? state.log.filter(e => e.rg === data.rg) : [];
     }
     function streakOf(data, qualifies) {
         const rows = relevantRows(data);
@@ -575,9 +1050,15 @@
         return n;
     }
     function badStreak(data) {
-        return streakOf(data, e => !['cold', 'route', 'first', 'write'].includes(e.cause) && e.p <= settings().warnPct);
+        return streakOf(data, e => !['route', 'first', 'write'].includes(e.cause) && e.p <= settings().warnPct);
     }
     function guidance(data) {
+        if (isMeasured(data) && data.p >= 70 && prefixOf(data) !== null && data.p - prefixOf(data) >= 40)
+            return {title:'직전 요청과 글이 달라도 캐시를 사용했어요',
+                desc:'서버가 입력의 ' + data.p + '%를 재사용했어요. 어떤 요청의 캐시인지는 알 수 없어요. 이 수치만 보고 설정을 바꿀 필요는 없어요.'};
+        if (isMeasured(data) && !data.w && data.p <= settings().warnPct && prefixOf(data) >= 80)
+            return {title:'글의 앞부분은 비슷하지만 재사용량이 적어요',
+                desc:'글자 일치율만으로 서버의 캐시 상태를 알 수 없어요. 설정을 유지하고 같은 연결의 다음 요청과 비교해 보세요.'};
         const writes = streakOf(data, e => e.w > 0 && e.c === 0);
         if (writes >= 3) return {
             title: `${writes}회 연속 새로 저장했지만 재사용한 토큰은 없어요`,
@@ -592,15 +1073,14 @@
     }
 
     // ---------------------------------------------------------------- gauge + chip
-    function gaugeSvg(p, level, cold) {
-        if (p == null) return '<svg class="gmc-gauge gmc-l-neutral" viewBox="0 0 24 24" aria-hidden="true"><path class="gmc-g-track" d="M4 16A8 8 0 0 1 20 16"/><path class="gmc-g-needle" d="M10 15h4"/></svg>';
+    function gaugeSvg(p, level) {
+        if (p == null) return '<svg class="gmc-gauge gmc-l-' + (level === 'idle' ? 'idle' : 'neutral') + '" viewBox="0 0 24 24" aria-hidden="true"><path class="gmc-g-track" d="M4 16A8 8 0 0 1 20 16"/><path class="gmc-g-needle" d="M10 15h4"/></svg>';
         const pct = Math.max(0, Math.min(100, p));
         const th = Math.PI * (1 - pct / 100);
         const ex = (12 + 8 * Math.cos(th)).toFixed(2), ey = (16 - 8 * Math.sin(th)).toFixed(2);
         const nx = (12 + 6 * Math.cos(th)).toFixed(2), ny = (16 - 6 * Math.sin(th)).toFixed(2);
         const prog = pct > 0 ? `<path class="gmc-g-prog" d="M4 16A8 8 0 0 1 ${ex} ${ey}"/>` : '';
-        const dot = cold ? '<circle class="gmc-g-dot" cx="20.5" cy="5" r="3"/>' : '';
-        return `<svg class="gmc-gauge gmc-l-${level}" viewBox="0 0 24 24" aria-hidden="true"><path class="gmc-g-track" d="M4 16A8 8 0 0 1 20 16"/>${prog}<path class="gmc-g-needle" d="M12 16L${nx} ${ny}"/><circle class="gmc-g-hub" cx="12" cy="16" r="1.8"/>${dot}</svg>`;
+        return `<svg class="gmc-gauge gmc-l-${level}" viewBox="0 0 24 24" aria-hidden="true"><path class="gmc-g-track" d="M4 16A8 8 0 0 1 20 16"/>${prog}<path class="gmc-g-needle" d="M12 16L${nx} ${ny}"/><circle class="gmc-g-hub" cx="12" cy="16" r="1.8"/></svg>`;
     }
     function chipLabel(data) {
         const s = settings();
@@ -619,97 +1099,306 @@
         parts.push(dataCause(data).short);
         return parts.filter(Boolean).join(' · ');
     }
-    function chipHost(mesEl) {
-        const pos = settings().chipPosition;
-        if (pos === 'bottom') {
-            let h = mesEl.querySelector(':scope .gmc-bottom');
-            if (!h) { h = document.createElement('div'); h.className = 'gmc-bottom'; const t = mesEl.querySelector('.mes_text'); (t ? t.parentNode : mesEl).insertBefore(h, t ? t.nextSibling : null); }
-            return h;
-        }
-        if (pos === 'meta') return mesEl.querySelector('.mesIDDisplay')?.parentNode || mesEl.querySelector('.mes_buttons');
-        return mesEl.querySelector('.mes_buttons');
-    }
-    function renderChip(mesId, batch = false) {
-        const root = document.querySelector(`#chat .mes[mesid="${mesId}"]`);
-        if (!root) return;
-        root.querySelectorAll('.gmc-chip, .gmc-bottom:empty').forEach((el) => el.remove());
-        const s = settings();
-        if (!s.enabled) return;
-        const msg = (ctx().chat || [])[mesId];
-        if (!msg || msg.is_user || msg.is_system) return;
-        const data = getData(msg);
-        if (!data) return;
-        const host = chipHost(root);
-        if (!host) return;
-        const level = levelOf(data);
-        const el = document.createElement('span');
-        el.className = `gmc-chip gmc-l-${level} gmc-size-${s.chipSize} gmc-pos-${s.chipPosition}`;
-        el.setAttribute('role', 'button');
-        el.setAttribute('tabindex', '0');
-        el.title = chipTitle(data);
-        el.dataset.mesid = String(mesId);
-        el.innerHTML = gaugeSvg(displayPct(data), level, data.cause === 'cold') + `<span class="gmc-label">${chipLabel(data)}</span><span class="gmc-elapsed"></span>`;
-        host.appendChild(el);
-        updateExtraMenuVisibility(root);
-        if (!batch) updateElapsed();
-    }
-    function renderAllChips() {
-        document.querySelectorAll('#chat .gmc-chip, #chat .gmc-bottom').forEach((el) => el.remove());
+    // One control for the selected variant of the newest AI reply.
+    let gauge, dock, observer, toolbarObserver, scheduled = false, elapsedTimer;
+    function latestReply() {
         const chat = ctx().chat || [];
-        document.querySelectorAll('#chat .mes[mesid]').forEach((el) => {
-            const id = Number(el.getAttribute('mesid'));
-            if (chat[id]) renderChip(id, true);
-        });
-        updateElapsed();
+        for (let i = chat.length - 1; i >= 0; i--) {
+            if (chat[i] && !chat[i].is_user && !chat[i].is_system) return chat[i];
+        }
+        return null;
     }
-    function updateExtraMenuVisibility(mesEl) {
-        const extra = mesEl.querySelector('.extraMesButtons');
-        const chip = mesEl.querySelector('.gmc-chip');
-        if (!chip) return;
-        const open = !!extra && extra.offsetParent !== null && getComputedStyle(extra).display !== 'none';
-        chip.classList.toggle('gmc-hidden', open && settings().chipPosition === 'buttons');
+    function gaugeValue() {
+        if (state.sessionChat !== chatKey()) return { label: '기록 없음' };
+        const active = state.active;
+        const msg = latestReply();
+        if (active?.rec && !active.ended && !active.rec.cancelled && !active.rec.attached) return { label: '측정 중' };
+        for (const r of state.records) {
+            if (r.target?.msg === msg && r.target?.sid === swipeIdOf(msg) && !r.done) return { label: '측정 중' };
+        }
+        const data = getData(msg);
+        return data ? { data, label: displayLabel(data) } : { label: state.loading ? '불러오는 중' : '기록 없음' };
+    }
+    function scheduleGauge() {
+        if (scheduled) return;
+        scheduled = true;
+        (window.requestAnimationFrame || (fn => setTimeout(fn, 0)))(() => {
+            scheduled = false;
+            renderGauge();
+        });
+    }
+    function miniBounds(el) {
+        const v = window.visualViewport;
+        return { x: (v?.offsetLeft || 0) + 6, y: (v?.offsetTop || 0) + 6,
+            w: Math.max(0, (v?.width || window.innerWidth) - el.offsetWidth - 12),
+            h: Math.max(0, (v?.height || window.innerHeight) - el.offsetHeight - 12) };
+    }
+    function bindGauge(el) {
+        el.addEventListener('click', e => {
+            e.stopPropagation(); e.preventDefault();
+            if (el !== gauge) return;
+            const {data} = gaugeValue();
+            if (!data) { if (state.sessionChat === chatKey()) openLog(); return; }
+            if (settings().chipClick === 'mini') openMini(data, el);
+            else openDetail(data);
+        });
+    }
+    // All coordinates are relative to the form. Never move other extensions' controls.
+    function toolbarGaps(width, height, controls, minHeight) {
+        const centers = [];
+        for (const r of controls.filter(r => r.anchor).sort((a,b) => a.top - b.top)) {
+            const y = Math.round((r.top + r.bottom) / 2);
+            if (y < minHeight / 2 || y + minHeight / 2 > height) continue;
+            if (!centers.some(c => Math.abs(c-y) < minHeight * .6)) centers.push(y);
+        }
+        const gaps = [];
+        for (const y of centers) {
+            const obstacles = controls.filter(r => r.top < y + minHeight/2 + 2 && r.bottom > y - minHeight/2 - 2)
+                .sort((a,b) => a.left - b.left);
+            let left = 6;
+            for (const r of obstacles) {
+                const right = Math.min(width - 6, r.left - 5);
+                if (right > left) gaps.push({left, right, y, edge:false});
+                left = Math.max(left, r.right + 5);
+            }
+            if (left < width - 6) gaps.push({left, right:width - 6, y, edge:true});
+        }
+        return gaps.sort((a,b) => Number(b.edge)-Number(a.edge) || a.y-b.y || b.right-a.right);
     }
 
-    // elapsed time on the latest chip (optional)
-    let elapsedTimer = null;
-    function updateElapsed() {
-        const s = settings();
-        document.querySelectorAll('#chat .gmc-elapsed').forEach((el) => { el.textContent = ''; el.classList.remove('gmc-elapsed-warn'); });
-        if (!s.enabled || !s.showElapsed || !state.lastMainAt) { if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; } return; }
-        const chips = document.querySelectorAll('#chat .gmc-chip');
-        const last = chips[chips.length - 1];
-        if (last) {
-            const ms = Date.now() - state.lastMainAt;
-            const el = last.querySelector('.gmc-elapsed');
-            el.textContent = ` · ${fmtGap(ms)} 지남`;
-            el.classList.toggle('gmc-elapsed-warn', ms > ttlMs());
+    const controlSelector = 'button, a, [role="button"], [tabindex], input, select, textarea, [contenteditable="true"], .menu_button, .interactable, #send_but, #options_button, #extensionsMenuButton, .fa-solid, .fa-regular';
+    function formControls(form, bounds) {
+        const controls = [];
+        const field = form.querySelector('#send_textarea') || form.querySelector('textarea, [contenteditable="true"]');
+        const fieldTop = field?.getBoundingClientRect().top ?? bounds.bottom;
+        function collect(el, inToolbar) {
+            if (el === dock || el === gauge) return;
+            const box = el.getBoundingClientRect();
+            const style = getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.position === 'fixed') return;
+            const toolbar = inToolbar || el.matches('#leftSendForm, #rightSendForm, [role="toolbar"], .toolbar');
+            const interactive = el.matches(controlSelector);
+            if ((!interactive || (toolbar && box.width >= bounds.width * .8)) && el.children.length && !el.matches('svg, canvas, img')) {
+                for (const child of el.children) collect(child, toolbar);
+                return;
+            }
+            if (!box.width || !box.height || box.bottom <= bounds.top || box.top >= bounds.bottom) return;
+            const center = box.top + box.height/2;
+            controls.push({
+                top:box.top-bounds.top, bottom:box.bottom-bounds.top,
+                left:box.left-bounds.left, right:box.right-bounds.left,
+                anchor:el !== field && (toolbar || interactive || el.parentElement !== form)
+                    && center < fieldTop && box.height >= 10,
+            });
         }
+        for (const el of form.children) collect(el,false);
+        return controls;
+    }
+
+    let lastSlot = null, layoutPending = false, observedForm = null;
+    const observedButtons = new Set();
+    function requestLayout() {
+        if (layoutPending) return;
+        layoutPending = true;
+        (window.requestAnimationFrame || (fn => setTimeout(fn, 0)))(() => {
+            layoutPending = false;
+            layoutGauge();
+        });
+    }
+    function watchControls(form) {
+        if (!observer) return;
+        const nodes = new Set([...form.children,...form.querySelectorAll(controlSelector)]);
+        nodes.delete(dock);
+        nodes.delete(gauge);
+        for (const el of nodes) if (dock.contains(el)) nodes.delete(el);
+        for (const node of observedButtons) if (!nodes.has(node)) {
+            observer.unobserve(node);
+            observedButtons.delete(node);
+        }
+        for (const node of nodes) if (!observedButtons.has(node)) {
+            observer.observe(node);
+            observedButtons.add(node);
+        }
+    }
+    function detachForm() {
+        observer?.disconnect(); toolbarObserver?.disconnect();
+        observer = toolbarObserver = null;
+        observedButtons.clear();
+        observedForm?.classList?.remove('gmc-anchor');
+        observedForm = lastSlot = null;
+        dock?.remove(); dock = null;
+    }
+    function attachForm(form) {
+        if (observedForm === form && dock?.parentElement === form) return;
+        detachForm();
+        observedForm = form;
+        dock = document.createElement('div');
+        dock.className = 'gmc-dock';
+        form.appendChild(dock);
+        if (!form.getBoundingClientRect) return;
+        if (getComputedStyle(form).position === 'static') form.classList.add('gmc-anchor');
+        if (typeof ResizeObserver !== 'undefined') {
+            observer = new ResizeObserver(requestLayout);
+            observer.observe(form);
+            observer.observe(gauge);
+            watchControls(form);
+        }
+        if (typeof MutationObserver !== 'undefined') {
+            toolbarObserver = new MutationObserver(records => {
+                if (!dock || observedForm !== form || !records.some(r => !dock.contains(r.target))) return;
+                if (dock.parentElement !== form || gauge?.parentElement !== dock) { scheduleGauge(); return; }
+                if (records.some(r => r.type === 'childList')) watchControls(form);
+                requestLayout();
+            });
+            toolbarObserver.observe(form,{childList:true,subtree:true,attributes:true,attributeFilter:['hidden','class','style']});
+        }
+    }
+    function layoutGauge() {
+        if (!gauge) return;
+        const form = observedForm;
+        if (form !== document.getElementById('send_form') || dock?.parentElement !== form || gauge.parentElement !== dock) {
+            renderGauge();
+            return;
+        }
+        if (!form?.getBoundingClientRect || !form.clientWidth) return;
+        // Exclude the fallback row while measuring, so wrapped toolbars don't push themselves down.
+        dock.classList.add('gmc-inline');
+        const box = form.getBoundingClientRect();
+        const h = gauge.offsetHeight;
+        const gaps = toolbarGaps(box.width,box.height,formControls(form,box),h);
+        let chosen, chosenMode;
+        // Prefer the previous anchor if it can still show the value. Only trade
+        // a numeric label for an icon once every candidate has been checked.
+        const previous = lastSlot && gaps.find(g => Math.abs(g.y-lastSlot.y)<3 && Math.abs(g.right-lastSlot.right)<3);
+        for (const mode of ['full','short','text','icon']) {
+            if (!gaps.length) break;
+            dock.dataset.compact = mode;
+            const needed = gauge.offsetWidth + 1;
+            if (previous && previous.right - previous.left >= needed) {
+                chosen = previous;
+                chosenMode = mode;
+                break;
+            }
+            if (!chosen) {
+                chosen = gaps.find(g => g.right - g.left >= needed);
+                chosenMode = mode;
+            }
+            if (chosen && (!previous || mode === 'text')) break;
+        }
+        lastSlot = chosen;
+        if (chosen) {
+            dock.dataset.compact = chosenMode;
+            dock.style.setProperty('--gmc-top',Math.round(chosen.y - h/2 - form.clientTop)+'px');
+            dock.style.setProperty('--gmc-right',Math.ceil(form.clientWidth + form.clientLeft - chosen.right)+'px');
+        }
+        // Check the rendered geometry too. Old styles or theme rules may
+        // invalidate a candidate even though the available width was sufficient.
+        const actual = chosen && gauge.getBoundingClientRect?.();
+        if (chosen && actual?.width && actual.height) {
+            const center = actual.top + actual.height/2 - box.top;
+            if (Math.abs(center-chosen.y)>Math.max(4,h/3) || actual.left < box.left+chosen.left-1 ||
+                actual.right > box.left+chosen.right+1) chosen = lastSlot = null;
+        }
+        if (!chosen) {
+            dock.removeAttribute('data-compact');
+            dock.classList.remove('gmc-inline');
+            dock.style.removeProperty?.('--gmc-right');
+            dock.style.removeProperty?.('--gmc-top');
+        }
+    }
+    function renderGauge() {
+        const s = settings();
+        const form = document.getElementById('send_form');
+        if (!s.enabled || !s.showGauge || !form) {
+            gauge?.remove();
+            gauge = null;
+            detachForm();
+            updateElapsed();
+            return;
+        }
+        if (!gauge) {
+            gauge = document.createElement('button');
+            gauge.type = 'button'; gauge.id = 'gmc_gauge';
+            bindGauge(gauge);
+        }
+        attachForm(form);
+        if (gauge.parentElement !== dock) dock.appendChild(gauge);
+        const {data, label} = gaugeValue();
+        const level = data ? levelOf(data) : 'idle';
+        gauge.style.setProperty?.('--gmc-size', gaugeSize() + 'px');
+        gauge.className = 'gmc-chip ' + themeClass() + ' gmc-l-' + level + ' gmc-size-' + s.chipSize + ' gmc-pos-fixed';
+        gauge.title = data ? chipTitle(data) : label + ' · 로그 열기';
+        gauge.setAttribute('aria-label', '마지막 AI 답장 · ' + gauge.title);
+        const compact = isMeasured(data) ? data.p + '%' : label === '측정 중' ? '…' : label;
+        gauge.innerHTML = gaugeSvg(data ? displayPct(data) : null, level)
+            + '<span class="gmc-label">' + (data ? chipLabel(data) : label) + '</span><span class="gmc-elapsed"></span>'
+            + '<span class="gmc-compact-label" aria-hidden="true">' + esc(compact) + '</span>';
+        updateElapsed(); layoutGauge();
+    }
+    function updateElapsed() {
+        const el = gauge?.querySelector('.gmc-elapsed');
+        if (!el || !settings().showElapsed || !state.lastMainAt) {
+            if (el) el.textContent = '';
+            if (elapsedTimer) clearInterval(elapsedTimer);
+            elapsedTimer = null; return;
+        }
+        const ms = Date.now() - state.lastMainAt;
+        el.textContent = ' · ' + (fmtGap(ms) || '0:00') + ' 지남';
+        el.title = '마지막 요청 이후 지난 시간';
+
         if (!elapsedTimer) elapsedTimer = setInterval(updateElapsed, 1000);
     }
 
     // ---------------------------------------------------------------- overlay (detail / log)
     let overlay = null;
-    let restoreSettings = null;
+    let restoreSettings = null, disposeViewport = null;
+    let listScroll = 0;
+    function fitViewport(el) {
+        const v = window.visualViewport;
+        function fit() {
+            if (el !== overlay || !el.style?.setProperty) return;
+            const w = v?.width || window.innerWidth, h = v?.height || window.innerHeight;
+            if (!w || !h) return;
+            for (const [k,n] of Object.entries({w, h, x:v?.offsetLeft||0, y:v?.offsetTop||0}))
+                el.style.setProperty('--gmc-v'+k, Math.round(n)+'px');
+        }
+        const targets = [[window,'resize'],[v,'resize'],[v,'scroll']];
+        targets.forEach(([t,k])=>t?.addEventListener?.(k,fit));
+        fit();
+        window.requestAnimationFrame?.(fit);
+        return () => targets.forEach(([t,k])=>t?.removeEventListener?.(k,fit));
+    }
     function themeClass() {
         const t = settings().theme;
         return t === 'light' ? 'gmc-theme-light' : t === 'dark' ? 'gmc-theme-dark' : 'gmc-theme-auto';
     }
     function openOverlay(html, onBind) {
         closeOverlay();
-        overlay = document.createElement('div');
+        const modal = typeof window.HTMLDialogElement?.prototype?.showModal === 'function';
+        const node = overlay = document.createElement(modal ? 'dialog' : 'div');
+        node.setAttribute?.('aria-label', '내 캐시 내놔');
         overlay.className = `gmc-overlay ${themeClass()}`;
         overlay.innerHTML = `<div class="gmc-panel" role="dialog" aria-modal="true"><div class="gmc-handle"></div>${html}</div>`;
         overlay.addEventListener('click', (e) => { if (e.target === overlay) closeOverlay(); });
         overlay.querySelectorAll('[data-gmc-close]').forEach((b) => b.addEventListener('click', closeOverlay));
-        document.body.appendChild(overlay);
-        if (onBind) onBind(overlay);
+        document.body.appendChild(node);
+        if (modal) {
+            node.addEventListener('cancel', e => { e.preventDefault(); if (overlay === node) closeOverlay(); });
+            node.addEventListener('close', () => { if (overlay === node) closeOverlay(); });
+            try { node.showModal(); } catch { node.setAttribute('open',''); }
+        }
+        disposeViewport = fitViewport(node);
+        if (onBind) onBind(node);
     }
     function closeOverlay() {
         if (!overlay) return;
         restoreSettings?.();
         restoreSettings = null;
-        overlay.remove();
+        disposeViewport?.(); disposeViewport = null;
+        const node = overlay;
         overlay = null;
+        if (node.open) node.close?.();
+        node.remove();
     }
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && overlay) closeOverlay(); });
 
@@ -717,28 +1406,31 @@
 
     function detailHtml(data) {
         const d = state.details.get(data.id);
-        const cause = !d && ['lore', 'ext', 'prompt'].includes(data.cause)
-            ? {title:'변경된 글의 보관 기간이 끝났어요', desc:'이 답장의 진단서에는 남아 있는 수치만 담겨요.'}
+        const cause = !d && ['lore', 'ext', 'prompt', 'dropped'].includes(data.cause)
+            ? {title:'변경된 글은 저장하지 않아요', desc:'이 답장의 진단서에는 남아 있는 수치만 담겨요.'}
             : guidance(data);
         const level = levelOf(data);
-        let h = `<div class="gmc-head"><div class="gmc-head-t"><b>${esc(data.model)}</b><span class="gmc-dim">${esc(timeStr(data.at))}</span></div><button class="gmc-x menu_button" data-gmc-close aria-label="닫기">✕</button></div><div class="gmc-body">`;
+        let h = `<div class="gmc-head"><button type="button" class="menu_button gmc-return" data-gmc-list>← 목록</button><div class="gmc-head-t"><b>${esc(data.model)}</b><span class="gmc-dim">${esc(timeStr(data.at))}</span></div><button class="gmc-x menu_button" data-gmc-close aria-label="닫기">✕</button></div><div class="gmc-body">`;
         h += `<div class="gmc-sum"><div class="gmc-ring gmc-l-${level}"><span>${isMeasured(data) ? data.p + '%' : '–'}</span><small>${isMeasured(data) ? '캐시 적중률' : '측정 불가'}</small></div><div class="gmc-stats">`;
-        if (isMeasured(data)) h += `<div><span class="gmc-dim">재사용 토큰 / 전체 입력</span><b>${fmt(data.c)} / ${fmt(data.i)} tk</b>${data.w ? `<span class="gmc-dim"> · 새로 저장 ${fmt(data.w)}</span>` : ''}</div>`;
+        if (isMeasured(data)) h += `<div><span class="gmc-dim">재사용 토큰 / 전체 입력</span><b>${fmt(data.c)} / ${fmt(data.i)} tk</b></div>`;
         else h += `<div><b>캐시 적중률</b><span class="gmc-dim">응답에서 재사용량을 확인할 수 없어요.</span></div>`;
+        h += `<div><span class="gmc-dim">새로 저장 / 출력 토큰</span><b>${number(data.w)} / ${number(data.o)}</b></div>`;
         h += `<div><span class="gmc-dim">앞부분 일치율</span><b>${prefixOf(data) == null ? '비교 불가' : prefixOf(data) + '%'}</b><span class="gmc-dim">실제 캐시 적중률과 다를 수 있어요.</span></div>`;
-        h += `<div><span class="gmc-dim">요청 간격</span><b>${data.gap ? '+' + fmtGap(data.gap) : '-'}</b>${data.gap && data.gap > (data.ttl || ttlMs()) ? '<span class="gmc-dim"> · 참고 시간 넘음</span>' : ''}</div></div></div>`;
+        h += `<div><span class="gmc-dim">요청 간격</span><b>${data.gap ? '+' + fmtGap(data.gap) : '-'}</b></div></div></div>`;
         h += `<div class="gmc-cause gmc-l-${level}"><b>${esc(cause.title)}</b>`;
         h += `<div>${esc(cause.desc)}</div></div>`;
-        if (data.gap > data.ttl && data.cause !== 'cold') h += '<div class="gmc-dim">참고 시간을 넘겼어요. 서버의 실제 만료 여부는 알 수 없어요.</div>';
+        if (isMeasured(data) && data.c === 0) h += '<div class="gmc-dim">첫 요청, 입력 변경, 긴 대화 간격 등 여러 가능성이 있어요. 이번 기록만으로 원인이나 만료 여부를 알 수 없어요.</div>';
+        if (data.facts?.side) h += '<div class="gmc-note">' + esc(originNote(data.facts,true)) + ' · 원인으로 확인된 것은 아니에요. 해당 항목의 위치나 내용이 달라졌는지 먼저 확인해 보세요.</div>';
+        if (!d && data.facts) h += '<div class="gmc-dim">' + esc(changeSummary(data,{hideSource:true})) + '</div>';
         if (d?.segments?.length && prefixOf(data) !== null) {
             h += '<div class="gmc-sec"><div class="gmc-dim">직전 요청과 비교 · 실제 캐시 위치는 알 수 없어요.</div>';
             if (d.breakAt >= d.count) h += '<div>직전 요청의 끝부분이 이번에는 빠졌어요.</div>';
             else if (d.breakAt >= 0) h += `<div>이번 요청 ${d.count}개 메시지 중 ${d.breakAt + 1}번째부터 달라졌어요.</div>`;
             else h += '<div>직전 요청의 글이 앞에서부터 그대로 이어져요.</div>';
-            h += `<div class="gmc-bar">${d.segments.map(s => `<div class="gmc-seg gmc-seg-${s.state}" style="flex:${s.w}">${esc(s.label)}</div>`).join('')}</div></div>`;
+            h += `<div class="gmc-bar">${d.segments.map(s => `<div class="gmc-seg gmc-seg-${s.state}" style="flex-grow:${s.w}">${esc(s.label)}</div>`).join('')}</div></div>`;
             if (d.breakAt >= 0) h += '<details class="gmc-local"><summary>변경된 글 보기 · 대화나 설정 원문이 보여요</summary><div data-gmc-local></div></details>';
         }
-        h += `<div class="gmc-dim gmc-small">진단서에는 대화나 이름이 들어가지 않아요. 직접 복사해 원하는 AI에 붙여넣을 수 있어요. <a href="${README_URL}" target="_blank" rel="noopener noreferrer">도움말</a></div></div>`;
+        h += `<div class="gmc-dim gmc-small">진단서에는 대화 원문을 넣지 않아요. 모델명과 확장 이름은 선택할 수 있어요. 직접 복사해 원하는 AI에 붙여넣을 수 있어요. <a href="${README_URL}" target="_blank" rel="noopener noreferrer">도움말</a></div></div>`;
         h += '<div class="gmc-foot"><button class="menu_button gmc-primary" data-gmc-copy>이 답장 진단서 보기</button>';
         if (relevantRows(data).length > 1) h += '<button class="menu_button" data-gmc-recent>최근 진단서 보기</button>';
         return h + '</div>';
@@ -746,17 +1438,13 @@
     function openDetail(data) {
         if (!data) return;
         openOverlay(detailHtml(data), ov => {
+            ov.querySelector('[data-gmc-list]')?.addEventListener('click', () => openLog(true));
             const local = ov.querySelector('.gmc-local');
             local?.addEventListener('toggle', () => {
                 const d = state.details.get(data.id);
                 const box = local.querySelector('[data-gmc-local]');
                 box.replaceChildren();
                 if (!local.open || !d) return;
-                if (d.culprit) {
-                    const match = document.createElement('p');
-                    match.textContent = `${d.culprit.kind === 'lore' ? '로어북' : '확장'} [${d.culprit.label}]에 비슷한 글이 있어요. 캐시에 미친 영향은 알 수 없어요.`;
-                    box.appendChild(match);
-                }
                 const pair = document.createElement('div');
                 pair.className = 'gmc-diff';
                 for (const [heading, snippet] of [['직전 요청', d.prevAround], ['이번 요청', d.curAround]]) {
@@ -775,12 +1463,13 @@
     function openMini(data, anchor) {
         document.querySelectorAll('.gmc-mini').forEach((m) => m.remove());
         const m = document.createElement('div');
-        m.className = `gmc-mini ${themeClass()}`;
-        m.innerHTML = `<b>${esc(data.model)}</b><div>${isMeasured(data) ? `${fmt(data.c)} / ${fmt(data.i)} tk` : esc(displayLabel(data))}</div><div class="gmc-dim">${esc(dataCause(data).short)}</div><button class="menu_button">자세히</button>`;
+        m.className = `gmc-mini ${themeClass()} gmc-l-${levelOf(data)}`;
+        m.innerHTML = `<b>${esc(data.model)}</b><strong class="gmc-mini-pct">${esc(displayLabel(data))}</strong><div>${isMeasured(data) ? `${fmt(data.c)} / ${fmt(data.i)} tk` : '재사용량 미확인'}</div><div class="gmc-dim">${esc(dataCause(data).short)}</div><button class="menu_button">자세히</button>`;
         document.body.appendChild(m);
-        const r = anchor.getBoundingClientRect();
-        m.style.top = `${Math.min(window.innerHeight - m.offsetHeight - 8, r.bottom + 6)}px`;
-        m.style.left = `${Math.max(8, Math.min(window.innerWidth - m.offsetWidth - 8, r.right - m.offsetWidth))}px`;
+        const r = anchor.getBoundingClientRect(), b = miniBounds(m);
+        const top = r.bottom + 6 <= b.y + b.h ? r.bottom + 6 : r.top - m.offsetHeight - 6;
+        m.style.top = Math.max(b.y, Math.min(b.y + b.h, top)) + 'px';
+        m.style.left = Math.max(b.x, Math.min(b.x + b.w, r.right - m.offsetWidth)) + 'px';
         m.querySelector('button').addEventListener('click', () => { m.remove(); openDetail(data); });
         setTimeout(() => document.addEventListener('click', function off(ev) { if (!m.contains(ev.target)) { m.remove(); document.removeEventListener('click', off); } }), 0);
     }
@@ -794,79 +1483,174 @@
         let h = `<div class="gmc-head"><div class="gmc-head-t"><b class="gmc-brand">${COIN}내 캐시 내놔 로그</b>${avg != null ? `<span class="gmc-dim">최근 평균 적중률 <b>${avg}%</b></span>` : ''}</div>
             <button type="button" class="gmc-x gmc-gear menu_button" data-gmc-settings aria-label="설정" title="설정"><span aria-hidden="true">⚙︎</span></button>
             <button type="button" class="gmc-x menu_button" data-gmc-close aria-label="닫기">✕</button></div>`;
-        h += `<div class="gmc-dim gmc-small gmc-pad">현재 채팅을 보는 동안만 기록해요. 채팅 전환·새로고침·확장 끄기 시 사라져요.</div>`;
+        h += `<div class="gmc-dim gmc-small gmc-pad">${historyStatus()} 게이지는 선택한 답변을 따라가요. 로그는 최근 요청부터 보여요. 스와이프로 기존 답변을 다시 봐도 기록은 늘지 않아요.</div>`;
         if (streak >= 3) h += `<div class="gmc-note gmc-pad">최근 ${streak}턴 연속 경고 기준 이하예요. 최근 진단서를 열어 수치를 비교해 보세요.</div>`;
         h += '<div class="gmc-body gmc-list">';
-        if (!rows.length) h += '<div class="gmc-dim gmc-pad">아직 기록이 없어요. 메시지를 하나 보내 보세요.</div>';
+        if (!rows.length) h += '<div class="gmc-dim gmc-pad">' + (state.loading ? '기록을 불러오고 있어요.' : '아직 기록이 없어요. 메시지를 하나 보내 보세요.') + '</div>';
         for (const e of rows) {
             const level = levelOf(e);
             const pctTxt = displayLabel(e);
-            h += `<button class="gmc-row" data-gmc-row="${esc(e.id)}">${gaugeSvg(displayPct(e), level, e.cause === 'cold')}<span class="gmc-row-main"><b>${esc(e.model)}</b><span class="gmc-dim">${esc(timeStr(e.at))} · ${e.gap ? '+' + fmtGap(e.gap) : '—'}<span class="gmc-row-tk-m">${isMeasured(e) ? ` · ${fmt(e.c)} / ${fmt(e.i)} tk` : ''}</span></span></span><span class="gmc-row-tk">${isMeasured(e) ? `<b>${fmt(e.c)}</b> / ${fmt(e.i)} tk` : '<span class="gmc-dim">측정 불가</span>'}</span><span class="gmc-row-p"><b>${esc(pctTxt)}</b><span class="gmc-tag gmc-l-${level}">${esc(dataCause(e).short)}</span></span></button>`;
+            h += `<button class="gmc-row gmc-l-${level}" data-gmc-row="${esc(e.id)}">${gaugeSvg(displayPct(e), level)}<span class="gmc-row-main"><b>${esc(e.model)}</b><span class="gmc-dim">${esc(timeStr(e.at))} · ${e.gap ? '+' + fmtGap(e.gap) : '—'}<span class="gmc-row-tk-m">${isMeasured(e) ? ` · ${fmt(e.c)} / ${fmt(e.i)} tk` : ''}</span></span></span><span class="gmc-row-tk">${isMeasured(e) ? `<b>${fmt(e.c)}</b> / ${fmt(e.i)} tk` : '<span class="gmc-dim">측정 불가</span>'}</span><span class="gmc-row-p"><b>${esc(pctTxt)}</b><span class="gmc-tag gmc-l-${level}">${esc(dataCause(e).short)}</span></span></button>`;
         }
         h += '</div><div class="gmc-foot">';
         if (latest) h += '<button class="menu_button gmc-primary" data-gmc-copyall>최근 진단서 보기</button>';
         return h + '<button class="menu_button" data-gmc-clear>기록 지우기</button></div>';
     }
-    function openLog() {
+    function openLog(back = false) {
+        if (back !== true) listScroll = 0;
+        if (settings().enabled && state.sessionChat !== chatKey()) {
+            resetSession(); loadHistory(); renderGauge();
+        }
         openOverlay(logHtml(), bindLog);
+        if (!state.loading) syncHistory();
     }
     function bindLog(ov) {
         ov.querySelector('[data-gmc-settings]')?.addEventListener('click', openSettings);
-        ov.querySelectorAll('[data-gmc-row]').forEach((b) => b.addEventListener('click', () => openDetail(findLogEntry(b.dataset.gmcRow))));
-        ov.querySelector('[data-gmc-copyall]')?.addEventListener('click', () => previewReport(relevantRows(state.log[0]), false, openLog));
-        ov.querySelector('[data-gmc-clear]')?.addEventListener('click', () => {
-            if (!confirm('이번 채팅의 측정 기록과 칩을 지울까요? 대화 내용은 그대로 남아요.')) return;
-            resetSession(); renderAllChips(); openLog();
-        });
+        const list = ov.querySelector('.gmc-list');
+        if (list) {
+            list.scrollTop = listScroll;
+            list.addEventListener('scroll', () => { if (ov === overlay) listScroll = list.scrollTop; });
+        }
+        ov.querySelectorAll('[data-gmc-row]').forEach(b => b.addEventListener('click', () => {
+            listScroll = list?.scrollTop || 0;
+            openDetail(findLogEntry(b.dataset.gmcRow));
+        }));
+        ov.querySelector('[data-gmc-copyall]')?.addEventListener('click', () => previewReport(relevantRows(state.log[0]), false, () => openLog(true)));
+        ov.querySelector('[data-gmc-clear]')?.addEventListener('click', () => clearHistory(false));
     }
     function refreshLogIfOpen() {
         if (overlay && overlay.querySelector('[data-gmc-clear]')) { const p = overlay.querySelector('.gmc-panel'); p.innerHTML = `<div class="gmc-handle"></div>${logHtml()}`; p.querySelectorAll('[data-gmc-close]').forEach((b) => b.addEventListener('click', closeOverlay)); bindLog(overlay); }
     }
 
     // ---------------------------------------------------------------- report / copy
-    // Positive allowlist: never serialize a request, response, label, model, URL, ID or timestamp.
+    // Only fixed labels and numbers are shared by default. Never export raw messages or identifiers.
     const number = n => Number.isSafeInteger(n) && n >= 0 ? String(n) : '미확인';
     const percent = n => Number.isSafeInteger(n) && n >= 0 && n <= 100 ? n + '%' : '미확인';
-    function changeSummary(e) {
-        const d = state.details.get(e.id);
-        if (e.cause === 'route') return '연결 변경';
-        if (e.cause === 'first') return '첫 기록';
-        if (!d || prefixOf(e) == null) return '비교 불가';
-        if (d.breakAt < 0) return '기존 글 유지';
-        if (d.breakAt >= d.count) return '끝부분 누락';
-        const kind = d.culprit?.kind === 'lore' ? '로어북과 유사' :
-            d.culprit?.kind === 'ext' ? '확장 글과 유사' : '글 변경';
-        return `${number(d.breakAt + 1)}번째/${number(d.count)}개 · ${kind}`;
+    const requests = ['미확인','일반','스와이프','다시 생성','이어쓰기'];
+    const sides = ['','직전 요청','이번 요청','양쪽 요청'];
+    const extensions = ['','CardInject','요약','작가 노트','벡터 검색','Data Bank'];
+    const roles = ['','시스템','사용자','AI','개발자'];
+    const kinds = ['비교 불가','첫 기록','연결 변경','이미지·도구 등으로 비교 불가','기존 글 유지','끝에 추가','끝부분 누락','글 변경','글 추가','글 삭제','순서 변경 가능'];
+    function modelId(s) {
+        return typeof s === 'string' && /^[a-z0-9][a-z0-9._:/+-]{0,119}$/i.test(s)
+            && !/(?:\/\/|sk-|gh[pousr]_|github_pat_|AIza|Bearer|api[_-]?key)/i.test(s) ? s : '미확인';
     }
-    function buildReport(entries, single) {
+    function comparisonFacts(rec) {
+        const c = rec.cmp, hit = rec.culprit;
+        const ext = hit?.kind === 'ext' ? (/^cardinject_/i.test(hit.label) ? 1 : Math.max(0,extensions.indexOf(hit.label))) : 0;
+        const type = {normal:1,swipe:2,regenerate:3,continue:4,append:4}[rec.genType];
+        const reason = rec.routeChanged ? 2 : c.unsupported ? 3 : c.first ? 1 :
+            c.breakAt < 0 ? (c.count > c.prevCount ? 5 : 4) : c.breakAt >= c.count ? 6 :
+            c.kind === 'dropped' ? 10 : !c.prevSpan && c.curSpan ? 8 : !c.curSpan && c.prevSpan ? 9 : 7;
+        const i = rec.usage?.input ?? rec.totalInput;
+        return cleanFacts({type,mode:rec.stream ? 2 : 1, reason, at:c.breakAt>=0 ? c.breakAt+1 : null,count:c.count,
+            role:['','system','user','assistant','developer'].indexOf(c.role), old:c.prevSpan?.length, now:c.curSpan?.length,
+            side:['','prev','cur','both'].indexOf(hit?.side), match:hit?.kind==='lore'?1:hit?2:0,ext,
+            delta: i && rec.priorTokens ? i - rec.priorTokens : null});
+    }
+    function cleanFacts(f={}) {
+        const code=(n,arr)=>Number.isInteger(n) && n>=0 && n<arr.length ? n : 0;
+        return {type:code(f.type,requests), mode:code(f.mode,[0,1,2]), reason:code(f.reason,kinds),
+            at:numeric(f.at), count:numeric(f.count), role:code(f.role,roles), old:numeric(f.old), now:numeric(f.now),
+            side:code(f.side,sides), match:code(f.match,[0,1,2]), ext:code(f.ext,extensions),
+            delta:Number.isSafeInteger(f.delta)?f.delta:null};
+    }
+    function originNote(f,withName) {
+        if (!f?.side) return '';
+        const kind = f.match===1 ? '로어북' : (withName && extensions[f.ext] ? extensions[f.ext]+'의 글' : '확장 글');
+        return sides[f.side] + '에서 ' + kind + '과 유사한 부분 발견';
+    }
+    function changeSummary(e,opts={}) {
+        const f=cleanFacts(e.facts);
+        const where = f.at && f.count && f.at <= f.count ? f.at+'번째/'+f.count+'개' : '';
+        const size = f.old != null && f.now != null ? '첫 변경 구간 길이 '+f.old+'→'+f.now+'자' : '';
+        return [where,roles[f.role],kinds[f.reason],size,opts.hideSource ? '' : originNote(f,opts.ext)].filter(Boolean).join(' · ');
+    }
+    // Compute on preview only. All labels come from the fixed vocabulary above.
+    function reportSummary(rows) {
+        const measured = rows.filter(e => isMeasured(e) && Number.isSafeInteger(e.i)
+            && Number.isSafeInteger(e.c) && e.c >= 0 && e.c <= e.i);
+        const sum = (items, key) => items.reduce((n,e) => n + e[key],0);
+        const rate = items => {
+            const p = 100 * sum(items,'c') / sum(items,'i');
+            return p > 0 && p < .05 ? '0.1% 미만' : p.toFixed(1) + '%';
+        };
+        const n = measured.length;
+        const lines = ['[측정 요약] ' + rows.length + '건 중 재사용량 확인 ' + n + '건 · 미확인 ' + (rows.length-n) + '건'];
+        if (!n) return [...lines, '재사용량을 확인할 수 없어 적중률 계산을 건너뛰었어요. 연결 서비스가 캐시 사용량을 전달하는지 먼저 확인하세요.'];
+        const input = sum(measured,'i'), cached = sum(measured,'c');
+        const misses = measured.filter(e => e.c === 0).length;
+        lines.push('확인한 입력 ' + fmt(input) + '토큰 · 재사용 ' + fmt(cached) + '토큰 · 나머지 입력 ' + fmt(input-cached) + '토큰');
+        if (n > 1) {
+            const p = measured.map(e => e.p);
+            lines.push('전체 입력 기준 적중률 ' + rate(measured) + ' · 최저 ' + Math.min(...p) + '% · 최고 ' + Math.max(...p) + '% · 재사용 0토큰 ' + misses + '회');
+            lines.push('적중률 흐름 (과거 → 최근)  ' + rows.slice().reverse().map(e => isMeasured(e) ? percent(e.p) : '미확인').join(' → '));
+            const types = [];
+            for (let k=0;k<requests.length;k++) {
+                const group = measured.filter(e => cleanFacts(e.facts).type === k);
+                if (group.length) types.push(requests[k] + ' ' + group.length + '건 ' + rate(group));
+            }
+            if (types.length > 1) lines.push('요청별 적중률  ' + types.join(' · ') + ' (유형별 차이의 원인은 확인할 수 없어요.)');
+        } else lines.push('확인된 1건의 적중률 ' + rate(measured));
+        const positions = new Map();
+        for (const e of rows) {
+            const f = cleanFacts(e.facts);
+            if (!f.at || f.at > f.count || !f.role || f.reason < 7) continue;
+            const label = f.at + '번째 ' + roles[f.role];
+            positions.set(label,(positions.get(label) || 0)+1);
+        }
+        const repeated = [...positions].filter(([,count]) => count >= 2);
+        if (repeated.length) lines.push('첫 변경 위치 반복  ' + repeated.map(([key,count]) => key + ' ' + count + '회').join(' · ') + ' (같은 글인지, 캐시에 영향을 줬는지는 알 수 없어요.)');
+        let advice;
+        if (!isMeasured(rows[0])) advice = '최근 요청은 재사용량 미확인이에요. 먼저 서비스 사용 내역에서 이 요청의 캐시 수치를 확인하세요.';
+        else if (rows.length >= 3 && rows.slice(0,3).every(e => isMeasured(e) && e.c === 0 && e.w > 0))
+            advice = '최근 3건은 모두 새로 저장했지만 재사용량이 0이에요. 변경된 글 보기에서 같은 구간이 반복해서 달라지는지 먼저 확인하세요.';
+        else if (rows[0].c === 0) advice = '이번 재사용량은 0이에요. 첫 요청, 입력 변경, 긴 요청 간격 등 여러 가능성이 있어요. 설정을 유지하고 다음 답장의 재사용 토큰을 확인하세요.';
+        else if (rows[0].p === 0) advice = '재사용 토큰이 있어요. 비율을 반올림해 0%로 표시됐어요. 상세 화면의 토큰 수를 확인하세요.';
+        else if (rows[0].p <= settings().warnPct) advice = '최근 적중률이 경고 기준 이하예요. 설정을 바꾸기 전에 낮은 기록에서 처음 바뀐 위치를 비교해 보세요.';
+        else if (misses) advice = '최근 답장에서는 재사용했어요. 재사용량이 0이었던 요청이 반복되는지 먼저 살펴보세요.';
+        else advice = '확인된 요청마다 캐시를 재사용했어요. 이 기록만 보면 현재 설정을 유지해도 괜찮아요.';
+        return [...lines,'[먼저 확인할 점] ' + advice];
+    }
+    function buildReport(entries, single, opts={}) {
         const rows = entries.slice(0, single ? 1 : 10);
         const lines = [
-            '실리태번에서 프롬프트 캐시를 사용하고 있어요. 아래 기록을 초보자도 이해할 수 있게 설명해 주세요.',
-            '확인된 사실과 추측을 구분하고, 설정을 바꾸기 전에 가장 먼저 확인할 한 가지와 확인 방법을 알려 주세요.',
-            '문제가 확인되지 않으면 그대로 사용해도 되는지 알려 주세요. 정보가 부족해도 대화 원문이나 인증 정보는 요청하지 마세요.',
-            '',
             `내 캐시 내놔 v${VERSION} 베타 · ${single ? '선택한 답장' : '같은 채팅·연결의 최근 기록 (최신순)'}`,
-            '전체 입력, 재사용, 새로 저장은 토큰 수예요. 미확인은 0이 아니에요.',
-            '앞부분 일치율은 글자 기준이에요. 글 변경이나 요청 간격만으로 캐시 미사용 원인이나 만료 여부는 알 수 없어요.',
+            ...reportSummary(rows),
             '',
-            '| 순서 | 전체 입력 | 재사용 | 새로 저장 | 캐시 적중률 | 앞부분 일치율 | 요청 간격(초) | 글 비교 | 응답 방식 |',
-            '|---|---|---|---|---|---|---|---|---|',
+            '실리태번 캐시 기록을 초보자에게 설명해 주세요. 사실과 추측을 구분하고, 설정을 유지해도 되는지와 먼저 확인할 한 가지를 알려 주세요. 원문이나 인증 정보는 요청하지 마세요.',
+            '',
+            '단위는 토큰이며 미확인은 0이 아니에요. 앞부분 일치율은 글자 기준이에요.',
+            '글과 간격은 각 기기의 직전 요청과 비교했어요. 변경 위치는 서버의 최종 배치와 다를 수 있고, 변경이나 간격만으로 원인과 만료 여부를 알 수 없어요.',
+            '',
+            '| 순서 | 전체 입력 | 재사용 | 새로 저장 | 캐시 적중률 | 앞부분 일치율 | 요청 간격(초) | 글 비교 | 응답 방식 | 요청 | 출력 | 입력 증감 | 재사용량 제공 |' + (opts.model ? ' 모델 |' : ''),
+            '|---|---|---|---|---|---|---|---|---|---|---|---|---|' + (opts.model ? '---|' : ''),
         ];
         rows.forEach((e, idx) => {
-            const stream = state.details.get(e.id)?.stream;
+            const f = cleanFacts(e.facts);
+            const stream = f.mode ? f.mode === 2 : state.details.get(e.id)?.stream;
+            const delta = Number.isSafeInteger(f.delta) ? (f.delta>0?'+':'') + f.delta : '–';
             const mode = stream === true ? '스트리밍' : stream === false ? '일반' : '미확인';
-            lines.push(`| ${idx + 1} | ${number(e.i)} | ${number(e.c)} | ${number(e.w)} | ${percent(e.p)} | ${percent(e.q)} | ${Number.isSafeInteger(e.gap) && e.gap > 0 ? number(Math.round(e.gap / 1000)) : '–'} | ${changeSummary(e)} | ${mode} |`);
+            lines.push(`| ${idx + 1} | ${number(e.i)} | ${number(e.c)} | ${number(e.w)} | ${percent(e.p)} | ${percent(e.q)} | ${Number.isSafeInteger(e.gap) && e.gap > 0 ? number(Math.round(e.gap / 1000)) : '–'} | ${changeSummary(e,opts)} | ${mode} | ${requests[f.type] || '미확인'} | ${number(e.o)} | ${delta} | ${isMeasured(e) ? '확인' : '미확인'} |${opts.model ? ' ' + modelId(e.model) + ' |' : ''}`);
         });
         return lines.join('\n');
     }
     function previewReport(entries, single, back) {
-        const report = buildReport(entries, single);
+        let report = buildReport(entries, single);
         const epoch = state.epoch;
         openOverlay(`<div class="gmc-head"><b>AI에 물어볼 진단서</b><button class="gmc-x menu_button" data-gmc-close aria-label="닫기">✕</button></div>
-            <div class="gmc-body"><div>${single ? '선택한 답장 1건' : '같은 채팅·연결에서 최근 ' + Math.min(entries.length, 10) + '건'}의 수치와 글 변경 유형만 담았어요. 대화·프롬프트 원문, 이름, 모델명, 주소, API 키는 제외했어요.</div>
+            <div class="gmc-body"><div>${single ? '선택한 답장 1건' : '같은 채팅·연결에서 최근 ' + Math.min(entries.length, 10) + '건'}의 측정값과 변경 유형을 담았어요. 대화·프롬프트 원문, 캐릭터 이름, 주소, API 키는 제외해요.</div>
+            <label class="checkbox_label"><input type="checkbox" data-gmc-model> 모델명 포함</label>
+            <label class="checkbox_label"><input type="checkbox" data-gmc-extension> 확인 가능한 관련 확장 이름 포함</label>
             <div class="gmc-dim">아래 내용만 복사돼요. AI에 자동으로 보내지 않아요. 다른 서비스에 붙여넣기 전에 내용을 확인해 주세요.</div>
             <textarea class="gmc-copybox" aria-label="복사할 진단서" readonly spellcheck="false">${esc(report)}</textarea></div>
             <div class="gmc-foot"><button class="menu_button" data-gmc-back>돌아가기</button><button class="menu_button gmc-primary" data-gmc-confirm>진단서 복사</button></div>`, ov => {
+            const model = ov.querySelector('[data-gmc-model]'), ext = ov.querySelector('[data-gmc-extension]');
+            const redraw = () => {
+                report = buildReport(entries,single,{model:!!model.checked,ext:!!ext.checked});
+                ov.querySelector('.gmc-copybox').value = report;
+            };
+            model.addEventListener('change',redraw); ext.addEventListener('change',redraw);
             ov.querySelector('[data-gmc-back]').addEventListener('click', back);
             ov.querySelector('[data-gmc-confirm]').addEventListener('click', e => {
                 if (epoch !== state.epoch || state.sessionChat !== chatKey()) return closeOverlay();
@@ -880,7 +1664,7 @@
         if (!ok) {
             const ta = document.createElement('textarea');
             ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.top = '0'; ta.style.opacity = '0';
-            document.body.appendChild(ta); ta.focus(); ta.select(); ta.setSelectionRange(0, text.length);
+            (overlay || document.body).appendChild(ta); ta.focus(); ta.select(); ta.setSelectionRange(0, text.length);
             try { ok = document.execCommand('copy'); } catch { ok = false; }
             ta.remove();
         }
@@ -894,8 +1678,8 @@
     // ---------------------------------------------------------------- settings UI
     function settingsHtml() {
         return `
-<div class="gmc-settings inline-drawer">
-  <div class="inline-drawer-toggle inline-drawer-header"><b class="gmc-brand">${COIN}내 캐시 내놔 <small>베타</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+<div class="gmc-settings inline-drawer gmc-drawer">
+  <div class="inline-drawer-toggle inline-drawer-header"><b class="gmc-brand">${COIN}내 캐시 내놔</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
   <div class="inline-drawer-content">
    <div class="gmc-preferences">
     <label class="checkbox_label"><input type="checkbox" id="gmc_enabled"> <b>켜기</b></label>
@@ -904,19 +1688,27 @@
     <div class="inline-drawer gmc-sub-drawer">
       <div class="inline-drawer-toggle inline-drawer-header"><span>부가 설정</span><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
       <div class="inline-drawer-content">
-        <h4>보이는 것</h4>
-        <label>칩 크기 <select id="gmc_chipSize" class="text_pole"><option value="small">작게</option><option value="detail">자세히</option></select></label>
-        <label>칩 위치 <select id="gmc_chipPosition" class="text_pole"><option value="buttons">버튼 줄 오른쪽</option><option value="bottom">메시지 맨 아래</option><option value="meta">#번호 옆 (PC)</option></select></label>
-        <label>칩을 누르면 <select id="gmc_chipClick" class="text_pole"><option value="detail">바로 상세</option><option value="mini">미니 팝업 먼저</option></select></label>
+        <h4>게이지</h4>
+        <label class="checkbox_label"><input type="checkbox" id="gmc_showGauge"> 게이지 표시</label>
+        <small class="gmc-dim">마지막 AI 답장에서 지금 선택한 답변의 수치예요. 스와이프하면 해당 답변의 기록을 보여 줘요. 게이지를 숨겨도 측정은 계속돼요.</small>
+        <div class="gmc-sizing">
+          <span>게이지 크기</span><span class="gmc-chip gmc-sample gmc-l-good" id="gmc_sample" aria-hidden="true">${gaugeSvg(84,'good')}84%</span>
+          <div><button type="button" aria-label="크기 줄이기" id="gmc_smaller">−</button>
+          <output id="gmc_size"></output><button type="button" aria-label="크기 키우기" id="gmc_larger">＋</button>
+          <button type="button" id="gmc_default_size">초기화</button></div>
+        </div>
+        <label>표시 방식 <select id="gmc_chipSize" class="text_pole"><option value="small">작게</option><option value="detail">자세히</option></select></label>
+        <label>게이지를 누르면 <select id="gmc_chipClick" class="text_pole"><option value="detail">바로 상세</option><option value="mini">미니 팝업 먼저</option></select></label>
         <label class="checkbox_label"><input type="checkbox" id="gmc_showElapsed"> 마지막 요청 후 지난 시간 표시</label>
         <label>테마 <select id="gmc_theme" class="text_pole"><option value="auto">실리태번 따라가기</option><option value="light">밝게</option><option value="dark">어둡게</option></select></label>
         <h4>측정</h4>
-        <label>요청 간격 참고 시간 <select id="gmc_ttlMode" class="text_pole"><option value="auto">기본 (5분, 참고용)</option><option value="manual">직접 입력</option></select></label>
-        <label id="gmc_ttl_row">참고 시간(분) <input type="number" id="gmc_ttlMinutes" class="text_pole" min="1" max="120"></label>
         <label>경고 기준 % <input type="number" id="gmc_warnPct" class="text_pole" min="0" max="100"></label>
         <h4>기록</h4>
-        <label>임시 로그 개수 <input type="number" id="gmc_logSize" class="text_pole" min="10" max="1000"></label>
-        <small class="gmc-dim">채팅을 바꾸거나 새로고침하거나 확장을 끄면 칩과 기록이 사라져요. 진단서에는 대화 원문이 들어가지 않아요.</small>
+        <label class="checkbox_label"><input type="checkbox" id="gmc_keepHistory"> 내 실리태번 서버에 측정 기록 저장 및 동기화</label>
+        <label>채팅방별 최근 기록 수 <select id="gmc_logSize" class="text_pole">${Array.from({length:10},(_,i)=>`<option value="${(i+1)*10}">${(i+1)*10}건</option>`).join('')}</select></label>
+        <small class="gmc-dim">같은 서버와 계정에서 요청 시각, 모델명, 토큰 수, 변경 유형, 구분용 값을 공유해요. 대화 원문은 저장하지 않아요. 저장을 끄면 기존 기록은 숨겨지고 새 기록은 현재 방에서만 보여요.</small>
+        <button type="button" class="menu_button" id="gmc_clear_all">모든 채팅방의 측정 기록 지우기</button>
+        <small class="gmc-dim">다른 기기에서도 이 계정의 측정 기록이 사라져요. 대화는 그대로 남아요.</small>
       </div>
     </div>
     <div class="gmc-guide"><a href="${README_URL}" target="_blank" rel="noopener noreferrer">사용 안내서 ↗</a> <small class="gmc-dim">v${VERSION} 베타</small></div>
@@ -951,34 +1743,76 @@
         const bindSel = (k, after) => { const el = wrap.querySelector(`#gmc_${k}`); el.value = s[k]; el.addEventListener('change', () => { settings()[k] = el.value; save(); after?.(); }); };
         const bindNum = (k, min, max, after) => { const el = wrap.querySelector(`#gmc_${k}`); el.value = s[k]; el.addEventListener('change', () => { const n = Number(el.value); const v = Math.max(min, Math.min(max, el.value.trim() !== '' && Number.isFinite(n) ? Math.trunc(n) : DEFAULTS[k])); el.value = v; settings()[k] = v; save(); after?.(); }); };
         bindCheck('enabled', () => { applyEnabled(); updateStatus(); });
-        bindSel('chipSize', renderAllChips);
-        bindSel('chipPosition', renderAllChips);
+        const size = wrap.querySelector('#gmc_size'), sample = wrap.querySelector('#gmc_sample');
+        const smaller = wrap.querySelector('#gmc_smaller'), larger = wrap.querySelector('#gmc_larger');
+        const resize = n => {
+            if (n != null) { setGaugeSize(n); renderGauge(); }
+            const px = gaugeSize();
+            size.textContent = px + 'px';
+            sample.style.setProperty?.('--gmc-size', px + 'px');
+            sample.className = 'gmc-chip gmc-sample gmc-l-good ' + themeClass();
+            smaller.disabled = px <= 20; larger.disabled = px >= 40;
+        };
+        smaller.addEventListener('click', () => resize(gaugeSize() - 2));
+        larger.addEventListener('click', () => resize(gaugeSize() + 2));
+        wrap.querySelector('#gmc_default_size').addEventListener('click', () => resize(defaultPixels()));
+        resize();
+        bindSel('chipSize', renderGauge);
+        bindCheck('showGauge', renderGauge);
+        bindCheck('keepHistory', () => {
+            resetSession(); loadHistory(); updateStatus(); renderGauge();
+        });
+        wrap.querySelector('#gmc_clear_all').addEventListener('click', () => clearHistory(true));
         bindSel('chipClick');
         bindCheck('showElapsed', updateElapsed);
         bindSel('theme', () => {
+            renderGauge(); resize();
+            document.querySelectorAll('.gmc-mini').forEach(el => el.remove());
             if (overlay) overlay.className = `gmc-overlay ${themeClass()}`;
         });
-        bindSel('ttlMode', () => { toggleTtlRow(); renderAllChips(); });
-        bindNum('ttlMinutes', 1, 120, renderAllChips);
-        bindNum('warnPct', 0, 100, renderAllChips);
-        bindNum('logSize', 10, 1000, () => { trimLog(); updateStatus(); });
+        bindNum('warnPct', 0, 100, renderGauge);
+        const limitSelect = wrap.querySelector('#gmc_logSize');
+        limitSelect.value = String(s.logSize);
+        limitSelect.addEventListener('change', () => {
+            const limit = Number(limitSelect.value);
+            if (!validLimit(limit) || (limit < s.logSize && !confirm('채팅방별로 최근 ' + limit + '건만 남길까요? 오래된 측정 기록은 해당 방을 열 때 삭제돼요. 대화는 그대로 남아요.'))) {
+                limitSelect.value = String(s.logSize); return;
+            }
+            const apply = () => { s.logSize=limit; save(); trimLog(); updateStatus(); renderGauge(); };
+            if (canSync()) {
+                limitSelect.disabled=true;
+                serverJob(state.remote, async()=>{
+                    await changeCatalog(d=>{d.limit=limit;},d=>d.limit===limit);
+                    apply(); syncHistory();
+                },true).finally(()=>{limitSelect.disabled=false;limitSelect.value=String(s.logSize);});
+            } else {
+                apply();
+                if (state.room) storeJob(state.room, rows=>rows.slice(0,limit));
+            }
+        });
         wrap.querySelector('#gmc_open_log').addEventListener('click', openLog);
-        const toggleTtlRow = () => { wrap.querySelector('#gmc_ttl_row').style.display = settings().ttlMode === 'manual' ? '' : 'none'; };
-        toggleTtlRow();
         updateStatus();
+    }
+    function historyStatus() {
+        if (state.syncError) return '서버 동기화 실패 · 임시 기록은 채팅방을 떠나기 전에 로그를 다시 열어 저장을 시도해 주세요.';
+        if (state.remote) return (state.loading ? '동기화 중' : '개인 서버 동기화 켜짐')+' · 채팅방별 최근 '+settings().logSize+'건';
+        if (state.storageError) return '브라우저 저장소에 접근하지 못했어요. 지금은 임시 기록만 보여요.';
+        return settings().keepHistory ? '이 브라우저에 채팅방별로 최근 ' + settings().logSize + '건까지 저장해요.'
+            : '저장 꺼짐 · 채팅 전환이나 새로고침 시 새 기록은 사라져요.';
     }
     function updateStatus() {
         const el = document.getElementById('gmc_status');
         if (!el) return;
         const s = settings();
-        el.textContent = s.enabled ? `작동 중 · 임시 기록 ${state.log.length}개` : '꺼짐 · 요청을 보지도, 기록하지도 않아요';
+        el.textContent = s.enabled ? `작동 중 · 기록 ${state.log.length}개 · ${historyStatus()}` : '꺼짐 · 요청을 보지도, 기록하지도 않아요';
     }
     function applyEnabled() {
         const on = settings().enabled;
         document.body.classList.toggle('gmc-off', !on);
-        if (!on) { resetSession(); closeOverlay(); document.querySelectorAll('.gmc-mini').forEach(el => el.remove()); }
-        renderAllChips();
-        updateElapsed();
+        resetSession();
+        if (!on) { closeOverlay(); document.querySelectorAll('.gmc-mini').forEach(el => el.remove()); }
+        else loadHistory();
+        updateStatus(); renderGauge();
     }
 
     function mountWand() {
@@ -1010,34 +1844,26 @@
         ev.on(T.MESSAGE_RECEIVED, messageReceived);
         if (T.GENERATION_ENDED) ev.on(T.GENERATION_ENDED, () => generationEnded());
         if (T.GENERATION_STOPPED) ev.on(T.GENERATION_STOPPED, () => generationEnded(true));
-        const rerender = (id) => { if (settings().enabled) setTimeout(() => renderChip(Number(id)), 0); };
-        ev.on(T.CHARACTER_MESSAGE_RENDERED, rerender);
-        if (T.MESSAGE_SWIPED) ev.on(T.MESSAGE_SWIPED, rerender);
-        if (T.MESSAGE_UPDATED) ev.on(T.MESSAGE_UPDATED, rerender);
-        if (T.MESSAGE_EDITED) ev.on(T.MESSAGE_EDITED, rerender);
-        if (T.MORE_MESSAGES_LOADED) ev.on(T.MORE_MESSAGES_LOADED, () => setTimeout(renderAllChips, 0));
+        const rerender = () => {
+            if (!settings().enabled) return;
+            document.querySelectorAll('.gmc-mini').forEach(el => el.remove());
+            scheduleGauge();
+        };
+        for (const event of ['CHARACTER_MESSAGE_RENDERED','MESSAGE_SWIPED','MESSAGE_UPDATED','MESSAGE_EDITED',
+            'MESSAGE_DELETED','MESSAGE_SWIPE_DELETED','MESSAGE_REORDERED','MESSAGE_SENT','CHAT_LOADED']) {
+            if (T[event]) ev.on(T[event], rerender);
+        }
         ev.on(T.CHAT_CHANGED, () => {
-            resetSession(); closeOverlay(); document.querySelectorAll(".gmc-mini").forEach(el => el.remove());
-            setTimeout(() => { renderAllChips(); updateElapsed(); }, 0);
+            resetSession(); closeOverlay();
+            document.querySelectorAll('.gmc-mini').forEach(el => el.remove());
+            if (settings().enabled) loadHistory();
+            renderGauge(); updateStatus(); scheduleGauge();
         });
-
-        // chip clicks and the "…" menu
-        const chatEl = document.getElementById('chat');
-        chatEl?.addEventListener('click', (e) => {
-            const chip = e.target.closest?.('.gmc-chip');
-            if (chip) {
-                e.stopPropagation();
-                const msg = (ctx().chat || [])[Number(chip.dataset.mesid)];
-                const data = getData(msg);
-                if (!data) return;
-                const full = findLogEntry(data.id) || data;
-                if (settings().chipClick === 'mini') openMini(full, chip); else openDetail(full);
-                return;
-            }
-            const mes = e.target.closest?.('.mes');
-            if (mes) setTimeout(() => updateExtraMenuVisibility(mes), 30);
-        }, true);
-        chatEl?.addEventListener('keydown', (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target.classList?.contains('gmc-chip')) { e.preventDefault(); e.target.click(); } });
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && !state.loading) syncHistory();
+        });
+        window.addEventListener?.('online', () => syncHistory());
+        window.addEventListener?.('resize', requestLayout);
 
         mountSettings();
         mountWand();
@@ -1049,7 +1875,8 @@
     if (typeof module !== 'undefined' && module.exports && typeof process !== 'undefined' && process.versions?.node) module.exports = {
         compare, normalizeUsage, readUsage, findCulprit, classify, buildSegments, pctOf, prefixPctOf,
         levelOf, gaugeSvg, buildReport, displayLabel, settings, generationStarted, generationEnded,
-        messageReceived, resetSession, beginRecord, finishRecord, getData, state, detailHtml, logHtml, openLog, openDetail,
+        digest, loadHistory, clearHistory, gaugeValue, storageKey, renderGauge, toolbarGaps, setGaugeSize, gaugeSize,
+        whenIdle: () => Promise.all([queue,syncQueue]), syncHistory, toWire, fromWire, closeOverlay, openSettings, messageReceived, resetSession, beginRecord, finishRecord, getData, state, detailHtml, logHtml, openLog, openDetail,
     };
 
     if (typeof jQuery === 'function') jQuery(() => { try { init(); } catch (e) { console.error('[GMC] init failed'); } });

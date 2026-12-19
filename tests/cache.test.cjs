@@ -71,7 +71,7 @@ test('similarity remains separate after a long interval',()=>{
     done(90);state.lastMainAt-=600000;
     const e=done(null);assert.equal(e.p,null);assert.equal(e.q,100);assert.equal(e.cause,'noUsage');
     assert.equal(displayLabel(e),'일치 100%');assert.equal(api.levelOf(e),'neutral');
-    state.lastMainAt-=600000;assert.equal(done(0).cause,'cold');
+    state.lastMainAt-=600000;const miss=done(0);assert.equal(miss.cause,'miss');assert.doesNotMatch(detailHtml(miss),/참고 시간|시간 간격이 길었어요/);
 });
 test('route changes, images, and tool calls suppress misleading comparisons',()=>{
     done(90);const b={...body,custom_url:'https://example.invalid/v1'};
@@ -120,7 +120,8 @@ test('delayed first swipe cannot overwrite the active second swipe',()=>{
     finishRecord(first,known(20));
     assert.equal(getData(m).p,90);assert.equal(m.extra.gmc,undefined);
     assert.equal(m.swipe_info[0].extra.gmc,undefined);
-    m.swipe_id=0;assert.equal(getData(m).p,20);assert.equal(getData(structuredClone(m)),null);
+    m.swipe_id=0;assert.equal(getData(m),null); // stale body mid-transition
+    m.mes=m.swipes[0];assert.equal(getData(m).p,20);assert.equal(getData(structuredClone(m)),null);
 });
 test('replaced message and ambiguous concurrent requests get no chip',()=>{
     const first=start();c.chat=[msg('first')];messageReceived(0);generationEnded();
@@ -175,28 +176,28 @@ test('ordinary messages remain readable after delayed swipe_info creation',()=>{
     m.swipe_id=0;m.swipe_info=[{send_date:123,extra:{}}];m.swipes=['hello'];
     assert.equal(getData(m).p,70);assert.equal(m.extra.gmc,undefined);
 });
-test('SillyTavern mock UI mounts, applies zero threshold, renders chip, toggles and rejects old callback',async()=>{
+test('SillyTavern mock UI mounts, applies zero threshold, renders one gauge, toggles and rejects old callback',async()=>{
     const vm=require('node:vm'),fs=require('node:fs');
     const slots={}, events={}, chips=[];
     const element=()=>({
-        style:{},dataset:{},classList:{toggle(){},remove(){}},children:[],listeners:{},
+        style:{},dataset:{},classList:{toggle(){},remove(){},contains(){return false}},children:[],listeners:{},
         setAttribute(){},addEventListener(k,f){this.listeners[k]=f},
-        appendChild(el){this.children.push(el)},querySelectorAll(){return []},
+        appendChild(el){el.parentElement=this; this.children.push(el); if(el.id==='gmc_gauge')chips.push(el)},querySelectorAll(){return []},
         querySelector(k){return k.startsWith('#gmc_')?(slots[k]??=element()):null},
         remove(){const i=chips.indexOf(this);if(i!==-1)chips.splice(i,1)}
     });
-    const host=element(),chat=element(),root=element(),buttons=element();
-    buttons.appendChild=el=>chips.push(el);root.getAttribute=()=>0;
+    const host=element(),chat=element(),root=element(),buttons=element(),form=element();
+    buttons.appendChild=()=>assert.fail('no per-message chips');root.getAttribute=()=>0;
     root.querySelector=k=>k==='.mes_buttons'?buttons:k==='.gmc-chip'?chips[0]:null;
     root.querySelectorAll=()=>chips.slice();
-    const doc={...element(),body:element(),getElementById:k=>k==='extensions_settings2'?host:k==='chat'?chat:slots['#'+k],
+    const doc={...element(),body:element(),getElementById:k=>k==='extensions_settings2'?host:k==='chat'?chat:k==='send_form'?form:slots['#'+k],
         createElement:element,querySelector:k=>k.startsWith('#chat .mes[')?root:null,
         querySelectorAll:k=>k==='#chat .mes[mesid]'?[root]:k.startsWith('#chat .gmc-chip')?chips.slice():[]};
     c.extensionSettings.give_me_my_cache={copyIncludesText:true};c.event_types=new Proxy({},{get:(o,k)=>k});
     c.eventSource={on:(k,f)=>events[k]=f};
     const win={fetch:(...args)=>response(...args)};
     const sandbox={window:win,document:doc,SillyTavern:global.SillyTavern,jQuery:fn=>fn(),
-        setTimeout,clearTimeout,URL,Response,TextDecoder,console};
+        setTimeout,clearTimeout,URL,Response,TextDecoder,TextEncoder,console};
     vm.runInNewContext(fs.readFileSync(require.resolve('../index.js'),'utf8'),sandbox);
     assert.equal(win.__GMC_TEST__,undefined);assert.equal(slots['#gmc_copyIncludesText'],undefined);assert.equal(slots['#gmc_persistChips'],undefined);
     const warn=slots['#gmc_warnPct'];warn.value='0';warn.listeners.change();assert.equal(settings().warnPct,0);
@@ -207,9 +208,18 @@ test('SillyTavern mock UI mounts, applies zero threshold, renders chip, toggles 
     let resolve;response=()=>new Promise(r=>resolve=r);events.GENERATION_STARTED('normal');
     const flight=win.fetch(url,{body:JSON.stringify(body)});
     const toggle=slots['#gmc_enabled'];toggle.checked=false;toggle.listeners.change();assert.equal(chips.length,0);
-    toggle.checked=true;toggle.listeners.change();assert.equal(chips.length,0);
+    toggle.checked=true;toggle.listeners.change();assert.equal(chips.length,1);
+    assert.match(chips[0].innerHTML,/기록 없음/);
     resolve(Response.json({usage:open(1)}));await flight;await tick();
-    assert.equal(chips.length,0);assert.equal(c.chat[0].extra.gmc,undefined);assert.equal(c.extensionSettings.give_me_my_cache.log,undefined);
+    assert.equal(chips.length,1);assert.match(chips[0].innerHTML,/기록 없음/);
+    const show=slots['#gmc_showGauge'];show.checked=false;show.listeners.change();assert.equal(chips.length,0);
+    assert.equal(settings().enabled,true);
+    response=()=>Response.json({usage:open(38)});
+    events.GENERATION_STARTED('normal');await win.fetch(url,{body:JSON.stringify(body)});
+    events.MESSAGE_RECEIVED(0,'normal');events.GENERATION_ENDED();await tick();
+    show.checked=true;show.listeners.change();assert.equal(chips.length,1);assert.match(chips[0].innerHTML,/38%/);
+    c.chat[0].mes='edited';events.MESSAGE_EDITED(0);await tick();assert.match(chips[0].innerHTML,/기록 없음/);
+    assert.equal(c.chat[0].extra.gmc,undefined);assert.equal(c.extensionSettings.give_me_my_cache.log,undefined);
 });
 test('single diagnostic does not include logs from other chats or models',()=>{
     const first=done(80);done(20,{...body,model:'unrelated-model'});
@@ -420,4 +430,25 @@ test('wand gear shares the bound settings form, restores on close, log return, c
     wand.click();gear();const toggle=slots['#gmc_enabled'];toggle.checked=false;toggle.listeners.change();
     assert.equal(body.children.length,0);assert.equal(home.children.length,1);assert.equal(home.children[0],form);
     assert.equal(host.children.length,1);
+});
+test('weighted usage and chronological display match four measured replies',()=>{
+    const rows=[[40606,34396,2],[41199,30350,1],[41483,30350,1],[39229,37182,2]].map(([i,c,type])=>({
+        i,c,v:2,p:Math.round(100*c/i),facts:{type,role:1,at:105,count:111,reason:7},model:'PRIVATE',
+    }));
+    const report=buildReport(rows,false);
+    assert.match(report,/162,517토큰 · 재사용 132,278토큰 · 나머지 입력 30,239토큰/);
+    assert.match(report,/81.4% · 최저 73% · 최고 95% · 재사용 0토큰 0회/);
+    assert.match(report,/95% → 73% → 74% → 85%/);
+    assert.match(report,/일반 2건 73.4% · 스와이프 2건 89.7%/);
+    assert.match(report,/105번째 시스템 4회/);assert.doesNotMatch(report,/PRIVATE/);
+});
+test('summary separates true misses, missing counts and tiny nonzero hits',()=>{
+    const missing={i:10000,c:null,q:100,p:null,v:2};
+    const zero={...missing,c:0,p:0,w:20}, small={...zero,c:1};
+    assert.match(buildReport([missing],true),/계산을 건너뛰었어요/);
+    assert.match(buildReport([zero,zero,zero],false),/최근 3건은 모두 새로 저장/);
+    const report=buildReport([small,zero,missing],false);
+    assert.match(report,/확인 2건 · 미확인 1건/);
+    assert.match(report,/재사용 0토큰 1회/);
+    assert.match(report,/반올림해 0%/);
 });
