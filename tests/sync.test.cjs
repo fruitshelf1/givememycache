@@ -191,3 +191,45 @@ test('failed update, malformed catalog and private model strings fail safely',as
     a.turn(3,66);await a.whenIdle();assert.equal(srv.files.get(file),'{"unrelated":true}');
     assert.equal(a.state.syncError,true);
 });
+
+test('stream end can precede the reply by a full server sync, with no extra log row',async()=>{
+    const srv=server(), a=device(srv), b=device(srv);
+    a.enter('room');a.turn(1,0);a.turn(2,37);await a.whenIdle();
+    a.generationStarted('normal');
+    const r=a.beginRecord({...body,stream:true},a.state.expectMain);
+    const reply=msg(3);a.ctx.chat.push(reply);
+    a.finishRecord(r,{input:100,cached:31,write:null});
+    a.generationEnded();
+    await a.whenIdle();
+    assert.deepEqual(values(a),[31,37,0]);
+    assert.equal(a.gaugeValue().label,'기록 없음');
+    a.messageReceived(2,'normal');
+    assert.equal(a.gaugeValue().label,'31%');
+    await a.whenIdle();
+    b.enter('room',a.ctx.chat);await b.whenIdle();
+    assert.equal(b.gaugeValue().label,'31%');assert.deepEqual(values(b),[31,37,0]);
+    assert.doesNotMatch(JSON.stringify([...srv.files]),/PRIVATE/);
+});
+
+test('final text and completion time are bound on render and survive another device',async()=>{
+    const srv=server(), a=device(srv), b=device(srv);
+    a.enter('room');await a.whenIdle();
+    for(const [i,late] of [false,true].entries()){
+        a.generationStarted('normal');
+        const r=a.beginRecord(body,a.state.expectMain);
+        const reply={...msg(i),gen_started:500+i,gen_finished:800+i};
+        a.ctx.chat.push(reply);
+        a.messageReceived(i,'normal');
+        const finish=()=>a.finishRecord(r,{input:100,cached:31+i,write:null});
+        if(!late)finish();
+        reply.mes+=' PRIVATE postprocessing';reply.gen_finished++;
+        a.messageRendered(i,'normal');
+        a.generationEnded();
+        if(late)finish();
+        await a.whenIdle();
+        b.enter('room',a.ctx.chat);await b.whenIdle();
+        assert.equal(b.gaugeValue().label,(31+i)+'%');
+        assert.equal(b.state.log.length,i+1);
+    }
+    assert.doesNotMatch(JSON.stringify([...srv.files]),/PRIVATE|gen_started|gen_finished/);
+});

@@ -97,6 +97,7 @@
         prev: null,                // previous main request snapshot in this chat
         lastMainAt: 0,
         active: null,              // generation awaiting its message event
+        pendingRender: null,       // one received reply awaiting final host formatting
         records: new Set(),        // in-flight records, including bound but unfinished ones
         epoch: 0,                  // invalidates callbacks on disable / chat switch
         genSeq: 0,
@@ -407,7 +408,7 @@
         state.remote = null; state.syncError = false;
         state.room = null; state.bindingSalt = ''; state.storageError = false; state.loading = false;
         for (const rec of state.records) cancelRecord(rec);
-        state.expectMain = null; state.active = null; state.prev = null;
+        state.expectMain = null; state.active = null; state.pendingRender = null; state.prev = null;
         state.lastMainAt = 0; state.activated = []; state.details.clear();
         state.sessionChat = null; state.log = []; state.mem = new WeakMap(); state.owners = new WeakMap();
         updateStatus();
@@ -528,8 +529,28 @@
         const ambiguous = !!state.active?.rec && !state.active.ended && !state.active.rec.target;
         const gen = { id: ++state.genSeq, type: type || 'normal', epoch: state.epoch,
             chatKey: key, ended: false, rec: null, ambiguous };
+        // A delayed event for the previous tail must not claim the new request.
+        gen.previousTail = state.active?.final;
+        state.pendingRender = null;
         if (state.active) state.active.ended = true;
         state.expectMain = gen; state.active = gen; state.activated = [];
+    }
+    function replySnapshot(msg) {
+        const sid = swipeIdOf(msg);
+        return { msg, sid, swipe: msg.swipe_info?.[sid], stamp: stampOf(msg,sid),
+            textKey: digest(selectedText(msg,sid) ?? ''), genId: msg.extra?.gen_id };
+    }
+    // Only relax the final text/finish time during ST's receipt -> render lifecycle.
+    // Never identify a reply by position, elapsed time, or the newest log entry.
+    function sameReply(a,b) {
+        if (a.msg !== b.msg || a.sid !== b.sid || a.genId !== b.genId ||
+            (a.swipe && a.swipe !== b.swipe)) return false;
+        if (a.stamp === b.stamp && a.textKey === b.textKey) return true;
+        if (!a.stamp || !b.stamp) return false;
+        const [sent,started] = JSON.parse(a.stamp);
+        const [nowSent,nowStarted] = JSON.parse(b.stamp);
+        return sent != null && sent !== '' && started != null && started !== '' &&
+            sent === nowSent && started === nowStarted;
     }
     function messageReceived(mesId, type) {
         const gen = state.active;
@@ -539,29 +560,67 @@
         const id = Number(mesId);
         const msg = ctx().chat?.[id];
         if (!Number.isInteger(id) || !msg || msg.is_user || msg.is_system) return;
-        if (gen.ended && (gen.finalMessage !== msg || gen.finalSwipe !== swipeIdOf(msg))) return;
         if (id !== ctx().chat.length - 1) return;
-        // Capture the exact object AND swipe when ST announces it; delayed usage may finish later.
-        const sid = swipeIdOf(msg);
+        const target = replySnapshot(msg);
+        if (gen.ended && (!gen.final || !sameReply(gen.final,target))) return;
+        if (gen.previousTail && sameReply(gen.previousTail,target)) return;
         let owners = state.owners.get(msg);
         if (!owners) { owners = new Map(); state.owners.set(msg, owners); }
-        owners.set(sid, rec.id);
-        rec.target = { msg, sid, stamp: stampOf(msg, sid), text: msg.mes ?? msg.swipes?.[sid], genId: msg.extra?.gen_id };
+        owners.set(target.sid, rec.id);
+        rec.target = target;
+        gen.previousTail = gen.final = null;
+        state.pendingRender = gen;
         tryAttach(rec);
-        if (gen.ended && state.active === gen) state.active = null;
+        if (gen.ended && state.active === gen) {
+            state.active = null;
+            gen.checkFrame = true;
+            scheduleGauge();
+        }
+    }
+    function refreshReply(gen) {
+        const rec = gen.rec, target = rec?.target;
+        if (!target || !valid(rec) || rec.genId !== state.genSeq) return;
+        const {msg,sid} = target;
+        if (ctx().chat?.at(-1) !== msg || msg.is_user || msg.is_system ||
+            state.owners.get(msg)?.get(sid) !== rec.id) return;
+        const final = replySnapshot(msg);
+        if (!sameReply(target,final)) return;
+        if (target.stamp === final.stamp && target.textKey === final.textKey) return;
+        rec.target = final;
+        // Reuse the original row even if usage was saved before the renderer ran.
+        rec.attached = false;
+        tryAttach(rec);
+    }
+    function messageRendered(mesId, type) {
+        const gen = state.pendingRender;
+        if (!gen || gen.rendered || ['quiet','impersonate','first_message'].includes(type)) return;
+        if (ctx().chat?.[Number(mesId)] !== gen.rec?.target?.msg) return;
+        gen.rendered = true;
+        refreshReply(gen);
+        if (gen.ended) gen.checkFrame = true;
+    }
+    function cancelPendingReply() {
+        state.pendingRender = null;
+        if (state.active?.ended) state.active = null;
     }
     function generationEnded(stopped = false) {
         const gen = state.active;
-        if (!gen) return;
+        if (stopped) cancelPendingReply();
+        if (!gen || (gen.ended && !stopped)) return;
         scheduleGauge();
         gen.ended = true; state.expectMain = null; state.activated = [];
-        // Streaming can emit GENERATION_ENDED immediately before MESSAGE_RECEIVED.
-        // Keep only that specific tail message eligible until the next event loop turn.
-        if (!stopped && gen.rec && !gen.rec.target && !gen.ambiguous) {
-            gen.finalMessage = ctx().chat?.at(-1);
-            gen.finalSwipe = swipeIdOf(gen.finalMessage);
-            setTimeout(() => { if (state.active === gen) state.active = null; }, 0);
-        } else state.active = null;
+        // Streaming may end before an async listener delivers MESSAGE_RECEIVED.
+        // Keep just this exact tail eligible until receipt, navigation or a new turn.
+        const tail = ctx().chat?.at(-1);
+        if (!stopped && gen.rec && !gen.rec.target && !gen.ambiguous && tail && !tail.is_user && !tail.is_system) {
+            gen.final = replySnapshot(tail);
+        } else {
+            state.active = null;
+            if (state.pendingRender === gen) {
+                refreshReply(gen);
+                gen.checkFrame = true;
+            }
+        }
         if (stopped && gen.rec && !gen.rec.done && !gen.rec.cancelled) {
             // Abort analysis only; the host owns the actual request.
             failRecord(gen.rec);
@@ -569,13 +628,13 @@
     }
     function tryAttach(rec) {
         if (!rec?.done || rec.attached || !rec.target || !valid(rec)) return;
-        const { msg, sid, text, genId } = rec.target;
+        const { msg, sid, textKey, genId } = rec.target;
         if (state.owners.get(msg)?.get(sid) !== rec.id) return;
         const chat = ctx().chat || [];
         if ((chat.at(-1) !== msg && !chat.includes(msg)) || msg.is_user || msg.is_system) return;
         if (rec.target.stamp !== stampOf(msg, sid)) return;
         const currentText = selectedText(msg, sid);
-        if (currentText !== text) return;
+        if (digest(currentText ?? '') !== textKey) return;
         const storedGenId = msg.swipe_info?.[sid]?.extra?.gen_id ?? (sid === swipeIdOf(msg) ? msg.extra?.gen_id : undefined);
         if (genId != null && storedGenId != null && genId !== storedGenId) return;
         rec.attached = true;
@@ -1124,6 +1183,14 @@
         scheduled = true;
         (window.requestAnimationFrame || (fn => setTimeout(fn, 0)))(() => {
             scheduled = false;
+            // Finish once after the host's remaining render listeners. A missing
+            // render event may arrive later, but ordinary redraws must not rebind edits.
+            const gen = state.pendingRender;
+            if (gen?.checkFrame) {
+                gen.checkFrame = false;
+                refreshReply(gen);
+                if (gen.rendered) state.pendingRender = null;
+            }
             renderGauge();
         });
     }
@@ -1849,9 +1916,14 @@
             document.querySelectorAll('.gmc-mini').forEach(el => el.remove());
             scheduleGauge();
         };
-        for (const event of ['CHARACTER_MESSAGE_RENDERED','MESSAGE_SWIPED','MESSAGE_UPDATED','MESSAGE_EDITED',
+        if (T.CHARACTER_MESSAGE_RENDERED) ev.on(T.CHARACTER_MESSAGE_RENDERED, (id,type) => {
+            messageRendered(id,type);
+            rerender();
+        });
+        if (T.MESSAGE_UPDATED) ev.on(T.MESSAGE_UPDATED, rerender);
+        for (const event of ['MESSAGE_SWIPED','MESSAGE_EDITED',
             'MESSAGE_DELETED','MESSAGE_SWIPE_DELETED','MESSAGE_REORDERED','MESSAGE_SENT','CHAT_LOADED']) {
-            if (T[event]) ev.on(T[event], rerender);
+            if (T[event]) ev.on(T[event], () => { cancelPendingReply(); rerender(); });
         }
         ev.on(T.CHAT_CHANGED, () => {
             resetSession(); closeOverlay();
@@ -1876,7 +1948,7 @@
         compare, normalizeUsage, readUsage, findCulprit, classify, buildSegments, pctOf, prefixPctOf,
         levelOf, gaugeSvg, buildReport, displayLabel, settings, generationStarted, generationEnded,
         digest, loadHistory, clearHistory, gaugeValue, storageKey, renderGauge, toolbarGaps, setGaugeSize, gaugeSize,
-        whenIdle: () => Promise.all([queue,syncQueue]), syncHistory, toWire, fromWire, closeOverlay, openSettings, messageReceived, resetSession, beginRecord, finishRecord, getData, state, detailHtml, logHtml, openLog, openDetail,
+        whenIdle: () => Promise.all([queue,syncQueue]), syncHistory, toWire, fromWire, closeOverlay, openSettings, messageReceived, messageRendered, resetSession, beginRecord, finishRecord, getData, state, detailHtml, logHtml, openLog, openDetail,
     };
 
     if (typeof jQuery === 'function') jQuery(() => { try { init(); } catch (e) { console.error('[GMC] init failed'); } });

@@ -452,3 +452,32 @@ test('summary separates true misses, missing counts and tiny nonzero hits',()=>{
     assert.match(report,/재사용 0토큰 1회/);
     assert.match(report,/반올림해 0%/);
 });
+
+test('a stale receipt cannot consume a new generation or a different swipe',async()=>{
+    const previous=start(); const old=msg('old');c.chat=[old];
+    finishRecord(previous,known(37));generationEnded();await tick();
+    const current=start();
+    messageReceived(0,'normal');
+    assert.equal(current.target,null);
+    const next=msg('new');c.chat.push(next);
+    messageReceived(1,'normal');finishRecord(current,known(31));generationEnded();
+    assert.equal(getData(old),null);assert.equal(getData(next).p,31);
+    const third=start(body,'swipe');
+    next.swipe_id=1;next.mes='new swipe';next.swipes.push(next.mes);
+    generationEnded();await tick();
+    next.swipe_id=0;next.mes='new';messageReceived(1,'swipe');finishRecord(third,known(92));
+    assert.equal(getData(next).p,31);assert.equal(third.attached,false);
+});
+
+test('end-before-receipt rejects changed generation, replaced reply and changed swipe identity',()=>{
+    for(const change of [
+        m=>{m.gen_started++},m=>{m.send_date++},m=>{m.extra.gen_id++},
+        m=>{c.chat[0]=structuredClone(m)},m=>{m.swipe_info[0]={extra:{}}}
+    ]){
+        resetSession();
+        const r=start(), m={...msg('same'),gen_started:1,send_date:2,extra:{gen_id:3}};
+        c.chat=[m];generationEnded();change(m);
+        messageReceived(0,'normal');finishRecord(r,known(31));
+        assert.equal(getData(c.chat[0]),null);assert.equal(r.attached,false);
+    }
+});

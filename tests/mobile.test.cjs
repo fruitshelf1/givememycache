@@ -211,3 +211,73 @@ test('mini popup still follows the gauge inside the visible keyboard viewport',(
     assert.match(modal().innerHTML,/91%/);
     d.api.closeOverlay();
 });
+
+test('mobile gauge accepts delayed streaming receipt and keeps the same reply through render',async()=>{
+    const {api,ids,ctx,events}=mount();
+    events.GENERATION_STARTED('normal');
+    const rec=api.beginRecord({messages:[],model:'test',stream:true},api.state.expectMain);
+    const reply={mes:'draft',send_date:44,gen_started:40,gen_finished:50,swipe_id:0};
+    ctx.chat.push(reply);
+    api.finishRecord(rec,{input:100,cached:31,write:null});
+    events.GENERATION_ENDED();
+    await new Promise(resolve=>setTimeout(resolve,12));
+    events.MESSAGE_RECEIVED(0,'normal');
+    assert.equal(api.gaugeValue().label,'31%');
+    reply.mes='final';reply.gen_finished=51;
+    events.CHARACTER_MESSAGE_RENDERED(0,'normal');
+    await new Promise(resolve=>setTimeout(resolve,10));
+    assert.match(ids.gmc_gauge.innerHTML,/31%/);
+    assert.equal(api.state.log.length,1);
+    reply.mes='manual edit';events.MESSAGE_EDITED(0);
+    events.CHARACTER_MESSAGE_RENDERED(0,'normal');
+    assert.equal(api.gaugeValue().label,'기록 없음');
+});
+
+test('a final host formatting pass in the same frame keeps a confirmed reply linked',async()=>{
+    const {api,ctx,events,ids}=mount();
+    events.GENERATION_STARTED('normal');
+    const rec=api.beginRecord({messages:[],model:'test'},api.state.expectMain);
+    const reply={mes:'raw',send_date:44,gen_started:40,gen_finished:50,swipe_id:0};
+    ctx.chat.push(reply);
+    events.MESSAGE_RECEIVED(0,'normal');
+    api.finishRecord(rec,{input:100,cached:37,write:null});
+    events.CHARACTER_MESSAGE_RENDERED(0,'normal');
+    events.GENERATION_ENDED();
+    reply.mes='formatted';reply.gen_finished=51;
+    await new Promise(resolve=>setTimeout(resolve,12));
+    assert.match(ids.gmc_gauge.innerHTML,/37%/);
+    assert.equal(api.state.pendingRender,null);
+    reply.mes='a later unrelated edit';
+    events.MESSAGE_UPDATED(0);
+    assert.equal(api.gaugeValue().label,'기록 없음');
+});
+
+test('pending receipt is invalidated by edits, navigation, swipes, deletion and stop',()=>{
+    for(const event of ['MESSAGE_EDITED','MESSAGE_SWIPED','MESSAGE_SWIPE_DELETED','MESSAGE_DELETED','CHAT_CHANGED','GENERATION_STOPPED']){
+        const {api,ctx,events}=mount();
+        events.GENERATION_STARTED('normal');
+        const rec=api.beginRecord({messages:[],model:'test',stream:true},api.state.expectMain);
+        ctx.chat.push({mes:'answer',gen_started:20,send_date:22});
+        api.finishRecord(rec,{input:100,cached:31,write:null});
+        events.GENERATION_ENDED();
+        events[event](0);
+        events.MESSAGE_RECEIVED(0,'normal');
+        assert.equal(api.gaugeValue().label,'기록 없음',event);
+        assert.equal(rec.attached,false,event);
+    }
+});
+
+test('an edit during rendering cannot silently adopt a measured value',async()=>{
+    const {api,ctx,events}=mount();
+    events.GENERATION_STARTED('normal');
+    const rec=api.beginRecord({messages:[],model:'test'},api.state.expectMain);
+    ctx.chat.push({mes:'initial',send_date:1,gen_started:2,gen_finished:3});
+    events.MESSAGE_RECEIVED(0,'normal');
+    api.finishRecord(rec,{input:100,cached:31,write:null});
+    ctx.chat[0].mes='manual edit';
+    events.MESSAGE_EDITED(0);
+    events.CHARACTER_MESSAGE_RENDERED(0,'normal');
+    events.GENERATION_ENDED();
+    await new Promise(resolve=>setTimeout(resolve,12));
+    assert.equal(api.gaugeValue().label,'기록 없음');
+});
