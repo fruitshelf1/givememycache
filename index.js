@@ -5,13 +5,14 @@
     'use strict';
 
     const MODULE = 'give_me_my_cache';
-    const VERSION = '0.1.2';
+    const VERSION = '0.1.3';
     const README_URL = 'https://github.com/fruitshelf1/givememycache#readme';
     const COIN = '<span class="gmc-coin" aria-hidden="true"></span>';
     const GEN_URL = /\/api\/backends\/chat-completions\/generate\/?(?:[?#]|$)/;
 
     const DEFAULTS = {
         enabled: true,
+        claudeProxyUsage: false,
         chipSize: 'small',          // small | detail
         showGauge: true,
         keepHistory: true,
@@ -385,7 +386,110 @@
         return data.p < 70 ? 'mid' : 'good';
     }
 
-    // ---------------------------------------------------------------- fetch hook (read-only)
+    // ST's Claude handler drops usage when wrapping a non-streaming response.
+    // Opt in only for a main Claude reverse-proxy reply. ST still expects JSON.
+    function shouldBufferClaude(s, body) {
+        return s.claudeProxyUsage === true && body.stream === false
+            && body.chat_completion_source === 'claude'
+            && typeof body.reverse_proxy === 'string' && !!body.reverse_proxy.trim()
+            && !body.json_schema && !(body.n > 1);
+    }
+
+    // ST's forwarding endpoint may omit Content-Type. Accept regular JSON as
+    // well as Messages SSE. Never re-send a generation on a parsing error.
+    function decodeClaudeReply(raw) {
+        const content = [], counts = [];
+        const observe = usage => {
+            if (usage && typeof usage === 'object') counts.push(usage);
+        };
+        const invalid = () => { throw new Error('Invalid Claude response'); };
+        if (raw.trimStart().startsWith('{')) {
+            const json = JSON.parse(raw);
+            if (json.error || json.type === 'error') return { reply: json, failed: true };
+            observe(json.usage);
+            if (Array.isArray(json.choices)) return { reply: json, counts };
+            if (!Array.isArray(json.content) || !json.content.length) invalid();
+            content.push(...json.content);
+        } else {
+            let complete = false, started = false, partial = '';
+            const inputs = new Map();
+            for (const line of raw.split(/\r\n|\n|\r/)) {
+                if (!line && partial) invalid();
+                if (!line.startsWith('data:')) continue;
+                const data = line.slice(5).trimStart();
+                if (!data) continue;
+                if (data.trimEnd() === '[DONE]') { complete = true; break; }
+                let event;
+                try { event = JSON.parse(partial + data); }
+                catch { partial += data + '\n'; continue; }
+                partial = '';
+                if (event.error || event.type === 'error') invalid();
+                const { index, delta } = event;
+                switch (event.type) {
+                    case 'message_start':
+                        if (started) invalid();
+                        started = true;
+                        observe(event.message?.usage);
+                        break;
+                    case 'content_block_start':
+                        if (index !== content.length || !event.content_block?.type) invalid();
+                        content.push(event.content_block);
+                        break;
+                    case 'content_block_delta': {
+                        const block = content[index];
+                        if (!Number.isSafeInteger(index) || !block || !delta) invalid();
+                        switch (delta.type) {
+                            case 'text_delta':
+                                if (typeof delta.text !== 'string' || block.type !== 'text') invalid();
+                                block.text = (block.text || '') + delta.text;
+                                break;
+                            case 'thinking_delta': block.thinking = (block.thinking || '') + delta.thinking; break;
+                            case 'signature_delta': block.signature = (block.signature || '') + delta.signature; break;
+                            case 'citations_delta': (block.citations ??= []).push(delta.citation); break;
+                            case 'input_json_delta': inputs.set(index, (inputs.get(index) || '') + delta.partial_json); break;
+                        }
+                        break;
+                    }
+                    case 'message_stop': complete = true; break;
+                }
+                observe(event.usage);
+            }
+            if (partial || !complete || !content.length) invalid();
+            for (const [index, json] of inputs) {
+                if (json.trim()) content[index].input = JSON.parse(json);
+            }
+        }
+        // Keep native blocks for ST's reasoning/tool handlers. Never include
+        // thinking in visible text or treat a tool's nested "usage" as billing.
+        const text = content.filter(b => b.type === 'text').map(b => b.text).join('');
+        return { reply: { choices: [{ message: { content: text } }], content }, counts };
+    }
+
+    async function bufferedClaudeResponse(res, rec, signal) {
+        const raw = await res.text();
+        if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+        let decoded;
+        try { decoded = decodeClaudeReply(raw); }
+        catch {
+            // JSON parser errors can contain private text. Do not log them.
+            decoded = { failed: true, reply: { error: { message: 'Claude 프록시 답변을 완전히 읽지 못했어요. 자동 재전송하지 않았어요. 일반 답변 측정 옵션을 확인해 주세요.' } } };
+        }
+        const headers = new Headers(res.headers);
+        for (const h of ['content-encoding','content-length','transfer-encoding']) headers.delete(h);
+        headers.set('content-type', 'application/json; charset=utf-8');
+        const response = new Response(JSON.stringify(decoded.reply), { status: res.status, statusText: res.statusText, headers });
+        if (decoded.failed) failRecord(rec);
+        else if (!valid(rec)) cancelRecord(rec);
+        else {
+            try {
+                captureCounts(rec, decoded.counts);
+                finishRecord(rec, normalizeUsage(decoded.counts));
+            } catch { cancelRecord(rec); }
+        }
+        return response;
+    }
+
+    // ---------------------------------------------------------------- fetch hook
     function valid(rec) {
         return !rec.cancelled && rec.epoch === state.epoch && settings().enabled && rec.chatKey === chatKey();
     }
@@ -432,7 +536,14 @@
         try { rec = beginRecord(body, gen); } catch (e) { console.warn('[GMC] begin failed'); return origFetch(input, init); }
 
         let res;
-        try { res = await origFetch(input, init); }
+        try {
+            const buffer = shouldBufferClaude(s, body);
+            const options = buffer ? { ...init, body: JSON.stringify({ ...body, stream: true }) } : init;
+            res = await origFetch(input, options);
+            // Even after a chat switch or disabling measurement, the original
+            // caller must still receive JSON. Only the host may abort its fetch.
+            if (buffer && res.ok && res.body) return await bufferedClaudeResponse(res, rec, init.signal);
+        }
         catch (error) { failRecord(rec); throw error; }
         try {
             if (!valid(rec)) { cancelRecord(rec); return res; }
@@ -1769,6 +1880,8 @@
         <label class="checkbox_label"><input type="checkbox" id="gmc_showElapsed"> 마지막 요청 후 지난 시간 표시</label>
         <label>테마 <select id="gmc_theme" class="text_pole"><option value="auto">실리태번 따라가기</option><option value="light">밝게</option><option value="dark">어둡게</option></select></label>
         <h4>측정</h4>
+        <label class="checkbox_label"><input type="checkbox" id="gmc_claudeProxyUsage"> Claude 프록시 일반 답변 측정</label>
+        <small class="gmc-dim">Claude 역방향 프록시에서 스트리밍을 끄면 사용량이 안 보일 때 켜세요. 내부에서 한 번만 스트리밍으로 요청하고 완성된 답변을 한꺼번에 보여 줘요. 프록시가 Claude 스트리밍을 지원해야 해요.</small>
         <label>경고 기준 % <input type="number" id="gmc_warnPct" class="text_pole" min="0" max="100"></label>
         <h4>기록</h4>
         <label class="checkbox_label"><input type="checkbox" id="gmc_keepHistory"> 내 실리태번 서버에 측정 기록 저장 및 동기화</label>
@@ -1826,6 +1939,7 @@
         resize();
         bindSel('chipSize', renderGauge);
         bindCheck('showGauge', renderGauge);
+        bindCheck('claudeProxyUsage');
         bindCheck('keepHistory', () => {
             resetSession(); loadHistory(); updateStatus(); renderGauge();
         });

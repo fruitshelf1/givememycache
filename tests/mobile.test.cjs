@@ -281,3 +281,13 @@ test('an edit during rendering cannot silently adopt a measured value',async()=>
     await new Promise(resolve=>setTimeout(resolve,12));
     assert.equal(api.gaugeValue().label,'기록 없음');
 });
+
+test('Claude proxy compatibility can be enabled and disabled via settings',()=>{
+    const {api,ids}=mount();
+    const toggle=ids.gmc_claudeProxyUsage;
+    assert.equal(toggle.checked,false);
+    for(const on of [true,false]){
+        toggle.checked=on;toggle.actions.change();
+        assert.equal(api.settings().claudeProxyUsage,on);
+    }
+});

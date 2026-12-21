@@ -365,7 +365,7 @@ test('release number and beta label, packaged icon, short cache labels and repor
     const fs=require('node:fs'), path=require('node:path');
     const manifest=require('../manifest.json');
     const css=fs.readFileSync(require.resolve('../style.css'),'utf8');
-    assert.equal(manifest.version,'0.1.2');
+    assert.equal(manifest.version,'0.1.3');
     assert.match(manifest.display_name,/베타/);
     const icon=css.match(/url\("\.\/([^"]+\.webp)"\)/)[1];
     assert.equal(fs.readFileSync(path.join(__dirname,'..',icon)).toString('ascii',8,12),'WEBP');
@@ -375,7 +375,7 @@ test('release number and beta label, packaged icon, short cache labels and repor
     assert.equal(displayLabel({...e,p:null,q:null}),'측정 불가');
     const html=detailHtml(e);
     for(const label of ['캐시 적중률','재사용 토큰 / 전체 입력','앞부분 일치율','요청 간격','실제 캐시 적중률과 다를 수 있어요.']) assert.ok(html.includes(label));
-    assert.match(buildReport([e],true),/v0\.1\.2 베타/);
+    assert.match(buildReport([e],true),/v0\.1\.3 베타/);
     assert.match(buildReport([e],true),/재사용 \| 새로 저장 \| 캐시 적중률/);
 });
 
@@ -480,4 +480,123 @@ test('end-before-receipt rejects changed generation, replaced reply and changed 
         messageReceived(0,'normal');finishRecord(r,known(31));
         assert.equal(getData(c.chat[0]),null);assert.equal(r.attached,false);
     }
+});
+
+const proxy = {...body, type:'normal', model:'claude-opus-5-5', chat_completion_source:'claude',
+    reverse_proxy:'http://proxy.example.invalid/v1', proxy_password:'fake-only', stream:false};
+const counts = {input_tokens:10,cache_read_input_tokens:860,cache_creation_input_tokens:130,output_tokens:1};
+const events = (usage=counts)=>[
+    {type:'message_start',message:{usage,content:[]}},
+    {type:'ping'},
+    {type:'content_block_start',index:0,content_block:{type:'thinking',thinking:''}},
+    {type:'content_block_delta',index:0,delta:{type:'thinking_delta',thinking:'internal'}},
+    {type:'content_block_delta',index:0,delta:{type:'signature_delta',signature:'sig'}},
+    {type:'content_block_stop',index:0},
+    {type:'content_block_start',index:1,content_block:{type:'text',text:''}},
+    {type:'content_block_delta',index:1,delta:{type:'text_delta',text:'테스트'}},
+    {type:'content_block_delta',index:1,delta:{type:'text_delta',text:' 🌱'}},
+    {type:'content_block_stop',index:1},
+    {type:'message_delta',usage:{output_tokens:55},delta:{stop_reason:'end_turn'}},
+    {type:'message_stop'}
+];
+const wire = events=>events.map(e=>'event: '+e.type+'\r\ndata: '+JSON.stringify(e)).join('\r\n\r\n');
+function request(b=proxy,signal) {
+    generationStarted(b.type);
+    return window.fetch(url,{method:'POST',body:JSON.stringify(b),signal});
+}
+test('Claude reverse proxy opt-in: one generation, native blocks, non-stream UI and actual cache counters',async()=>{
+    assert.equal(settings().claudeProxyUsage,false);
+    settings().claudeProxyUsage=true;
+    const init=Object.freeze({body:JSON.stringify(proxy),headers:{'X-CSRF-Token':'mock'},signal:new AbortController().signal});
+    let calls=0;
+    response=(u,o)=>{
+        calls++; assert.equal(u,url);assert.deepEqual(JSON.parse(o.body),{...proxy,stream:true});
+        assert.equal(o.headers,init.headers);assert.equal(o.signal,init.signal);
+        const bytes=new TextEncoder().encode(wire(events()));
+        return new Response(new ReadableStream({start(s){for(const b of bytes)s.enqueue(Uint8Array.of(b));s.close()}}));
+    };
+    generationStarted('normal');
+    const res=await window.fetch(url,init);
+    const json=await res.json();
+    assert.equal(calls,1);assert.equal(JSON.parse(init.body).stream,false);
+    assert.match(res.headers.get('content-type'),/json/);
+    assert.equal(json.choices[0].message.content,'테스트 🌱');
+    assert.deepEqual(json.content,[{type:'thinking',thinking:'internal',signature:'sig'},{type:'text',text:'테스트 🌱'}]);
+    c.chat=[msg('테스트 🌱')];messageReceived(0);generationEnded();
+    const [row]=state.log;
+    assert.equal(state.log.length,1);
+    assert.deepEqual([row.i,row.c,row.w,row.o,row.p],[1000,860,130,55,86]);
+    assert.equal(getData(c.chat[0]).p,86);
+    assert.doesNotMatch(JSON.stringify(state.log),/internal|private-prompt|fake-only|localhost|테스트/);
+    assert.match(buildReport([row],true),/일반/);
+});
+test('opt-in is inert for other sources, direct Claude, quiet, schema, streaming and disabled',async()=>{
+    for(const [enabled,b] of [[false,proxy],[true,{...proxy,reverse_proxy:''}],[true,{...proxy,chat_completion_source:'custom'}],
+        [true,{...proxy,type:'quiet'}],[true,{...proxy,json_schema:{}}],[true,{...proxy,stream:true}]]){
+        resetSession();settings().claudeProxyUsage=enabled;
+        const init={body:JSON.stringify(b)},res=Response.json({choices:[]});
+        response=(u,o)=>{assert.equal(o,init);return res};
+        generationStarted(b.type);assert.equal(await window.fetch(url,init),res);
+        await tick();generationEnded();
+    }
+});
+test('proxy keeps missing usage unknown, distinguishes zero, handles native JSON and rerolls',async()=>{
+    settings().claudeProxyUsage=true;
+    response=()=>new Response(wire(events({input_tokens:44,output_tokens:1})));
+    await request();assert.equal(state.log[0].p,null);generationEnded();
+    response=()=>Response.json({type:'message',content:[{type:'text',text:'ok'}],usage:{...counts,cache_read_input_tokens:0}});
+    assert.equal((await (await request({...proxy,type:'swipe'})).json()).choices[0].message.content,'ok');
+    assert.equal(state.log[0].p,0);assert.equal(state.log[0].w,130);
+});
+test('Claude tool payload is restored and never interpreted as usage',async()=>{
+    settings().claudeProxyUsage=true;
+    const stream=events();stream.splice(-2,0,
+        {type:'content_block_start',index:2,content_block:{type:'tool_use',id:'id',name:'test',input:{}}},
+        {type:'content_block_delta',index:2,delta:{type:'input_json_delta',partial_json:'{"usage":'}},
+        {type:'content_block_delta',index:2,delta:{type:'input_json_delta',partial_json:JSON.stringify(open(8,99999))+'}'}},
+        {type:'content_block_stop',index:2});
+    response=()=>new Response(wire(stream));
+    const reply=await (await request()).json();
+    assert.deepEqual(reply.content[2].input,{usage:open(8,99999)});
+    assert.equal(state.log[0].i,1000);
+});
+test('proxy HTTP errors, interrupted events, malformed payload and aborted calls never retry or log',async()=>{
+    settings().claudeProxyUsage=true;let calls=0;
+    for(const raw of [wire(events().slice(0,-1)),wire([{type:'error',error:{message:'sensitive'}}]),'data: {private\n\ndata: [DONE]']){
+        response=()=>{calls++;return new Response(raw)};
+        const json=await (await request()).json();assert.ok(json.error);
+        assert.doesNotMatch(JSON.stringify(json),/private|sensitive/);generationEnded();
+    }
+    const fail=new Response('upstream',{status:429});
+    response=()=>{calls++;return fail};assert.equal(await request(),fail);generationEnded();
+    const controller=new AbortController();
+    response=()=>{calls++;controller.abort();return new Response(wire(events()))};
+    await assert.rejects(request(proxy,controller.signal),{name:'AbortError'});
+    assert.equal(calls,5);assert.equal(state.log.length,0);assert.equal(state.records.size,0);
+});
+test('chat switch while buffering returns JSON to the host without recording in the new chat',async()=>{
+    settings().claudeProxyUsage=true;
+    let ctrl;
+    response=()=>new Response(new ReadableStream({start(c){ctrl=c}}));
+    const pending=request();await tick();c.chatId='chat-b';resetSession();
+    ctrl.enqueue(new TextEncoder().encode(wire(events())));ctrl.close();
+    assert.equal((await (await pending).json()).choices[0].message.content,'테스트 🌱');
+    assert.equal(state.log.length,0);assert.equal(state.records.size,0);
+});
+test('stopping a buffered generation discards its measurement without replaying it',async()=>{
+    settings().claudeProxyUsage=true;
+    let ctrl, calls=0;
+    response=()=>{calls++;return new Response(new ReadableStream({start(c){ctrl=c}}))};
+    const pending=request();await tick();
+    generationEnded(true);
+    ctrl.enqueue(new TextEncoder().encode(wire(events())));ctrl.close();
+    await pending;
+    assert.equal(calls,1);assert.equal(state.log.length,0);assert.equal(state.records.size,0);
+});
+test('regular JSON from a proxy stays usable, including explicit 0 cache reads',async()=>{
+    settings().claudeProxyUsage=true;
+    const payload={choices:[{message:{content:'ok'}}],usage:open(0)};
+    response=()=>Response.json(payload);
+    assert.deepEqual(await (await request()).json(),payload);
+    assert.equal(state.log[0].p,0);
 });
