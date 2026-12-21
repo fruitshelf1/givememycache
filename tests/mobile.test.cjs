@@ -67,7 +67,7 @@ test('iOS-style visual viewport, three entry points, gear, list back, cancel and
     assert.equal(modal().style['--gmc-vh'],'768px');
     view.height=340;view.offsetTop=56;view.actions.resize();
     assert.equal(modal().style['--gmc-vh'],'340px');assert.equal(modal().style['--gmc-vy'],'56px');
-    assert.match(modal().innerHTML,/gmc-ring gmc-l-good/);
+    assert.match(modal().innerHTML,/gc-score gmc-l-good/);
     modal().querySelector('[data-gmc-list]').click();
     const list=modal().querySelector('.gmc-list');list.scrollTop=160;
     modal().nodes.row0.click();modal().querySelector('[data-gmc-list]').click();
@@ -113,15 +113,26 @@ test('measured colors ignore cause, missing vs similarity differ and segments co
     assert.deepEqual(Array.from(segs,s=>s.label),['시스템 · 카드 · 프리셋','대화 기록 3개','확장 글과 유사','대화 기록 5개','최근']);
     assert.match(css,/\.gmc-bar\s*\{[^}]*flex-wrap: wrap/);
 });
-test('name switches are opt-in and removed on new preview; text changes with partial match do not trigger large gap note',()=>{
+test('model is on initially and report options persist on a new preview; text changes with partial match do not trigger large gap note',()=>{
     const d=mount();measure(d,20,'ABCDE111');measure(d,75,'ABCDE222');
     const e=d.api.state.log[0];assert.equal(e.q,63);assert.doesNotMatch(d.api.detailHtml(e),/직전 요청과 글이 달라도/);
     d.api.openDetail(e);
     const click=()=>d.modal().querySelector('[data-gmc-copy]').click();
-    click();assert.doesNotMatch(d.modal().innerHTML,/\| test \|/);
-    const model=d.modal().querySelector('[data-gmc-model]');model.checked=true;model.actions.change();
-    assert.match(d.modal().querySelector('.gmc-copybox').value,/\| test \|/);
-    d.modal().querySelector('[data-gmc-back]').click();click();assert.doesNotMatch(d.modal().innerHTML,/\| test \|/);
+    click();
+    const model=d.modal().querySelector('[data-gmc-model]');
+    assert.equal(model.checked,true);
+    const excerpt=d.modal().querySelector('[data-gmc-excerpt]');
+    assert.equal(excerpt.checked,false);
+    excerpt.checked=true;excerpt.actions.change();
+    model.checked=false;model.actions.change();
+    d.modal().querySelector('[data-gmc-show]').click();
+    const visible=d.modal().querySelector('.gmc-copybox').value;
+    assert.match(visible,/ABCDE111/);assert.doesNotMatch(visible,/모델 test/);
+    d.modal().querySelector('[data-gmc-back]').click();
+    d.modal().querySelector('[data-gmc-back]').click();click();
+    assert.equal(d.modal().querySelector('[data-gmc-model]').checked,false);
+    assert.equal(d.modal().querySelector('[data-gmc-excerpt]').checked,true);
+    assert.doesNotMatch(JSON.stringify(d.ctx.extensionSettings),/ABCDE/);
     d.api.closeOverlay();
 });
 
@@ -282,12 +293,12 @@ test('an edit during rendering cannot silently adopt a measured value',async()=>
     assert.equal(api.gaugeValue().label,'기록 없음');
 });
 
-test('Claude proxy compatibility can be enabled and disabled via settings',()=>{
-    const {api,ids}=mount();
-    const toggle=ids.gmc_claudeProxyUsage;
-    assert.equal(toggle.checked,false);
-    for(const on of [true,false]){
-        toggle.checked=on;toggle.actions.change();
-        assert.equal(api.settings().claudeProxyUsage,on);
-    }
+test('settings no longer expose the internal measurement switches',()=>{
+    assert.doesNotMatch(fs.readFileSync(require.resolve('../index.js'),'utf8'),/id="gmc_(claude|gemini)ProxyUsage"/);
+});
+test('internal streaming control defaults on and can be turned off',()=>{
+    const d=mount(),box=d.ids.gmc_internalStream;
+    assert.equal(box.checked,true);
+    box.checked=false;box.actions.change();
+    assert.equal(d.api.settings().internalStream,false);
 });

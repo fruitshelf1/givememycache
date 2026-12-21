@@ -31,7 +31,7 @@ const body={model:'google/gemini-4-carbon', custom_url:'https://PRIVATE.invalid/
 function device(srv,storage=new Map()){
     const ctx={chat:[],chatId:'PRIVATE chat',characters:[{avatar:'PRIVATE avatar'}],characterId:0,chatMetadata:{integrity:'PRIVATE identifier'},
         extensionSettings:{},getRequestHeaders:()=>({test:1}),extensionPrompts:{}};
-    const win={fetch:srv.fetch.bind(srv),localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)}};
+    const win={fetch:srv.fetch.bind(srv),localStorage:{getItem:k=>storage.get(k),removeItem:k=>storage.delete(k),setItem:(k,v)=>storage.set(k,v)}};
     const doc={querySelectorAll:()=>[],getElementById:()=>null,addEventListener(){}};
     const scope={SillyTavern:{getContext:()=>ctx},window:win,document:doc,TextEncoder,TextDecoder,URL,Response,
         btoa,AbortController,console,setTimeout,clearTimeout,confirm:()=>true,alert:msg=>assert.fail(msg),
@@ -232,4 +232,34 @@ test('final text and completion time are bound on render and survive another dev
         assert.equal(b.state.log.length,i+1);
     }
     assert.doesNotMatch(JSON.stringify([...srv.files]),/PRIVATE|gen_started|gen_finished/);
+});
+test('deletion of a known chat preserves all other rooms and messages',async()=>{
+    const srv=server(),a=device(srv);
+    a.enter('A');a.turn(1,31);await a.whenIdle();
+    a.enter('B');a.turn(2,82);await a.whenIdle();
+    const before=structuredClone(a.ctx.chat);
+    await a.forgetRoom('character','A');
+    assert.deepEqual(a.ctx.chat,before);
+    const b=device(srv);
+    b.enter('A',[msg(1)]);await b.whenIdle();assert.deepEqual(values(b),[]);
+    b.enter('B',[msg(2)]);await b.whenIdle();assert.deepEqual(values(b),[82]);
+});
+test('ambiguous same chat name cannot cause automatic removal',async()=>{
+    const srv=server(),a=device(srv);
+    a.enter('A');a.turn(0,30);await a.whenIdle();
+    a.ctx.characters[0].avatar='other';a.enter('A');a.turn(1,60);await a.whenIdle();
+    const before=[...srv.files];
+    await a.forgetRoom('character','A');await a.whenIdle();
+    assert.deepEqual([...srv.files],before);
+});
+test('reset clears settings, records, layout and writer ID but leaves unrelated information intact',async()=>{
+    const srv=server(),a=device(srv);
+    a.ctx.extensionSettings.unrelated=true;a.storage.set('untouched',1);
+    a.setGaugeSize(28);a.enter('A');a.turn(1,44);await a.whenIdle();
+    a.enter('B');a.turn(2,86);await a.whenIdle();assert.ok(srv.files.size>=3);
+    const before=structuredClone(a.ctx.chat);
+    await Promise.all([a.cleanAll(),a.cleanAll()]);
+    assert.equal(srv.files.size,0);assert.deepEqual([...a.storage],[['untouched',1]]);
+    assert.deepEqual(a.ctx.extensionSettings,{unrelated:true});
+    assert.deepEqual(a.ctx.chat,before);assert.deepEqual(values(a),[]);
 });
