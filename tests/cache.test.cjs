@@ -981,3 +981,46 @@ test('no per-item billing inference from a token ratio or a full replacement',()
     assert.equal(api.writeSplit(d),null);
     assert.doesNotMatch(buildReport([d],true),/전부 다시 저장|다시 저장한 글/);
 });
+// 0.2.0 looked for usage in only a few places, so gateways that nest it lost their measurement.
+for (const [label,reply] of [
+    ['inside choices[0]',{choices:[{index:0,delta:{},usage:open(80)}]}],
+    ['in a gateway wrapper',{choices:[],gateway:{usage:open(80)}}],
+    ['in an array',[{choices:[],usage:open(80)}]],
+    ['NanoGPT cache fields',{usage:{prompt_tokens:100,cache_creation_input_tokens:0,cache_read_input_tokens:80}}],
+    ['NanoGPT pricing block',{usage:{prompt_tokens:100},x_nanogpt_pricing:{cacheReadInputTokens:80,cacheCreationInputTokens:0}}],
+    ['default 0 next to a real count',{usage:{prompt_tokens:100,prompt_tokens_details:{cached_tokens:0},cache_read_input_tokens:80}}],
+    ['default 0 next to the pricing block',{usage:{prompt_tokens:100,prompt_tokens_details:{cached_tokens:0},cache_read_input_tokens:0},x_nanogpt_pricing:{cacheReadInputTokens:80}}],
+    ['outer 0, real count in choices[0]',{choices:[{index:0,delta:{},usage:open(80)}],usage:open(0)}],
+    ['outer 0 first, real count in a wrapper',{usage:open(0),provider:{usage:open(80)}}],
+    ['cached tokens beside prompt_tokens',{usage:{prompt_tokens:20,cache_creation_input_tokens:0,cache_read_input_tokens:80}}],
+]) for (const stream of [true,false]) for (const source of ['nanogpt','zai','custom']) test(`usage ${label} · ${source} · ${stream?'stream':'plain'}`,async()=>{
+    const text=stream?'data: {"choices":[{"delta":{"content":"{답변"}}],"usage":null}\n\ndata: '+JSON.stringify(reply)+'\n\ndata: [DONE]\n\n':JSON.stringify(reply);
+    response=async()=>new Response(text,{headers:{'content-type':stream?'text/event-stream':'application/json'}});
+    generationStarted('normal');
+    const res=await window.fetch(url,{method:'POST',body:JSON.stringify({...body,type:'normal',stream,chat_completion_source:source})});
+    assert.equal(await res.text(),text);
+    await tick();
+    if (/default 0|outer 0|cached tokens beside/.test(label)) { assert.equal(state.log[0].c,null); assert.equal(state.log[0].p,null); }
+    else { assert.equal(state.log[0].i,100); assert.equal(state.log[0].c,80); assert.equal(state.log[0].p,80); }
+});
+test('a reply without any cache counter stays unknown, never 0%',async()=>{
+    response=async()=>new Response(JSON.stringify({choices:[],usage:{prompt_tokens:100,prompt_tokens_details:null}}),{headers:{'content-type':'application/json'}});
+    generationStarted('normal');
+    await window.fetch(url,{method:'POST',body:JSON.stringify({...body,type:'normal',stream:false,chat_completion_source:'nanogpt'})});
+    await tick();
+    assert.equal(state.log[0].p,null);assert.equal(state.log[0].cause,'noUsage');
+});
+
+test('conflicting counters and impossible totals stay unknown',()=>{
+ assert.equal(normalizeUsage([{prompt_tokens:100,cache_read_input_tokens:120}]),null);
+ assert.equal(normalizeUsage([{prompt_tokens:100,prompt_tokens_details:{cached_tokens:20},cache_read_input_tokens:80}]),null);
+ assert.equal(normalizeUsage([{prompt_tokens:100,prompt_tokens_details:{cached_tokens:0},cache_read_input_tokens:80}]),null);
+});
+
+test('a default 0 in the pricing block does not cancel the reported count',async()=>{
+    response=async()=>new Response(JSON.stringify({choices:[],usage:open(80),x_nanogpt_pricing:{cacheReadInputTokens:0}}),{headers:{'content-type':'application/json'}});
+    generationStarted('normal');
+    await window.fetch(url,{method:'POST',body:JSON.stringify({...body,type:'normal',stream:false,chat_completion_source:'nanogpt'})});
+    await tick();
+    assert.equal(state.log[0].p,80);
+});

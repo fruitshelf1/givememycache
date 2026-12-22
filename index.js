@@ -122,18 +122,30 @@
     };
 
     // ---------------------------------------------------------------- usage parsing
+    // Gateways put usage in different places: beside the reply, inside choices[0],
+    // or in their own wrapper. Look everywhere except in what the model or a tool wrote.
+    const WRITTEN = new Set(['content','text','parts','tool_calls','function_call','functionCall','functionResponse',
+        'arguments','args','input','output','reasoning','reasoning_details','tools','tool','tool_call','tool_results','function','error']);
     function collectUsage(obj, out, depth = 0) {
         if (!obj || typeof obj !== 'object' || depth > 6) return;
         for (const key of Object.keys(obj)) {
             const v = obj[key];
-            if ((key === 'usage' || key === 'usageMetadata') && v && typeof v === 'object') out.push(v);
-            else if (['message','response','data','result','metadata'].includes(key)
-                && v && typeof v === 'object' && !Array.isArray(v) && !['tool','function'].includes(v.role)) collectUsage(v, out, depth + 1);
+            if (!v || typeof v !== 'object') continue;
+            if ((key === 'usage' || key === 'usageMetadata') && !Array.isArray(v)) {
+                // NanoGPT may report the cache split only in its own pricing block.
+                const own = obj.x_nanogpt_pricing, billed = own?.cacheReadInputTokens;
+                const counted = [v.cache_read_input_tokens, v.prompt_tokens_details?.cached_tokens, v.prompt_cache_hit_tokens].some(n => tokenCount(n) !== null);
+                // A default 0 on the bill must not cancel a count the reply itself reports.
+                out.push({...v, _gmcPricingRead: counted && billed === 0 ? undefined : billed,
+                    _gmcPricingWrite: own?.cacheCreationInputTokens});
+            } else if (!WRITTEN.has(key) && !['tool','function'].includes(v.role)) collectUsage(v, out, depth + 1);
         }
     }
     const tokenCount = v => Number.isSafeInteger(v) && v >= 0 ? v : null;
+    // Contradictory cache counters are unknown until the provider format is verified.
+    const readCount = (...values) => { const n = [...new Set(values.map(tokenCount).filter(v => v !== null))]; return n.length === 1 ? n[0] : null; };
     const firstCount = (...values) => values.map(tokenCount).find(v => v !== null) ?? null;
-
+    const better = (next, best) => !!next && (!best || next.input >= best.input);
     function normalizeUsage(list) {
         // Each candidate is a coherent snapshot. Never combine maxima from unrelated fields.
         let best = null;
@@ -141,9 +153,9 @@
             if (!u || typeof u !== 'object') continue;
             const cr = tokenCount(u.cache_read_input_tokens);
             const cw = firstCount(u.cache_creation_input_tokens, u.prompt_tokens_details?.cache_write_tokens,
-                u.input_tokens_details?.cache_write_tokens, u.prompt_tokens_details?.cache_creation_tokens);
-            const ct = firstCount(u.prompt_tokens_details?.cached_tokens, u.input_tokens_details?.cached_tokens,
-                u.cachedContentTokenCount, u.prompt_cache_hit_tokens, cr);
+                u.input_tokens_details?.cache_write_tokens, u.prompt_tokens_details?.cache_creation_tokens, u._gmcPricingWrite);
+            const ct = readCount(u.prompt_tokens_details?.cached_tokens, u.input_tokens_details?.cached_tokens,
+                u.cachedContentTokenCount, u.prompt_cache_hit_tokens, cr, u._gmcPricingRead);
             let input = null, cached = ct, write = cw;
             if (tokenCount(u.prompt_tokens) !== null) {
                 input = u.prompt_tokens;
@@ -158,7 +170,8 @@
             // Missing, invalid, or internally inconsistent cache fields are not a measured 0%.
             if (!Number.isSafeInteger(input) || input <= 0 || cached === null || cached > input || (write !== null && cached + write > input)) continue;
             const candidate = { input, cached, write };
-            if (!best || input >= best.input) best = candidate;
+            if (best && candidate.input === best.input && candidate.cached !== best.cached) return null;
+            if (better(candidate, best)) best = candidate;
         }
         return best;
     }
@@ -175,8 +188,8 @@
                 u.cache_creation_input_tokens == null && u.cache_read_input_tokens == null ? u.input_tokens : null);
             if (total > 0) rec.totalInput = total;
             const write = firstCount(u.cache_creation_input_tokens, u.prompt_tokens_details?.cache_write_tokens,
-                u.input_tokens_details?.cache_write_tokens, u.prompt_tokens_details?.cache_creation_tokens);
-            const read = firstCount(u.cache_read_input_tokens,u.prompt_tokens_details?.cached_tokens,
+                u.input_tokens_details?.cache_write_tokens, u.prompt_tokens_details?.cache_creation_tokens, u._gmcPricingWrite);
+            const read = readCount(u.cache_read_input_tokens,u.prompt_tokens_details?.cached_tokens,
                 u.input_tokens_details?.cached_tokens,u.cachedContentTokenCount,u.prompt_cache_hit_tokens);
             if (write != null && (total == null || write + (read ?? 0) <= total)) rec.reportedWrite = write;
         }
@@ -221,7 +234,7 @@
             collectUsage(obj, found);
             captureCounts(rec,found);
             const next = normalizeUsage(found);
-            if (next && (!best || next.input >= best.input)) best = next;
+            if (better(next, best)) best = next;
             return true;
         };
         function flush() {

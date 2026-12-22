@@ -1,6 +1,6 @@
 // SillyTavern loads extensions as ES modules. Share a single runtime across
 // the settings panel and the host's optional clean-data action.
-import './index.js?gmc=0.2.0-20261222c';
+import './index.js?gmc=0.2.0-20261223b';
 const cleanup = globalThis[Symbol.for('gmc.lifecycle.v2')];
 export async function onClean() {
     try {
